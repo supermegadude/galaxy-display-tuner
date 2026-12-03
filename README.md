@@ -4,200 +4,218 @@
 [![Latest release](https://img.shields.io/github/v/release/supermegadude/galaxy-display-tuner)](https://github.com/supermegadude/galaxy-display-tuner/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-A root module that tunes SurfaceFlinger frame pacing and touch-to-display latency on Samsung Galaxy phones running **One UI 9 (Android 17)**. It is a ground-up rewrite of [LeanxModulostk/DisplayOverclocking](https://github.com/LeanxModulostk/DisplayOverclocking), which targeted Adreno devices on Android 11–14.
+> [!NOTE]
+> **Credits, attribution & fork notice.** This project is a heavily modified fork of **[LeanxModulostk/DisplayOverclocking](https://github.com/LeanxModulostk/DisplayOverclocking)**, published by **LeanxModulostk** with module authorship credited to **yexCm**. The upstream git history is preserved in this repository.
+>
+> * **From the original:**
+>   * the idea of switching SurfaceFlinger to work-duration timing for lower touch latency
+>   * the default timing values, kept as the Balanced profile
+>   * the `frame_rate_multiple_threshold` tweak, kept in the Efficiency profile
+>   * the Magisk module layout
+> * **Rewritten or added here:**
+>   * every script
+>   * device and panel detection
+>   * the safety layers
+>   * the WebUI and its tests
+>   * the build and update pipeline
+>
+> Details are in [NOTICE](NOTICE) and [Technical findings](#technical-findings-upstream-module-vs-android-17). Thank you to the original authors.
 
-* **Primary target:** Galaxy S23 Ultra (SM-S918U1 / SM-S918B, Snapdragon 8 Gen 2 "kalama").
-* **Other Samsung phones on Android 14+** install with a warning: the timing logic is chip-agnostic, but the values are untested there.
-* **Ships with a WebUI** to switch profiles, audit the live display state and measure frame pacing and touch latency on the phone itself.
+A root module that tunes SurfaceFlinger frame pacing and touch-to-display latency on **Samsung Galaxy phones and tablets running One UI 9 (Android 17)**. It reads each device's refresh rates and SoC at install and boot, and offers only the profiles that suit that panel.
 
-> [!IMPORTANT]
-> **Testing status.** The scripts were checked against the AOSP `android-17.0.0_r2` SurfaceFlinger source and exercised end to end on a simulated SM-S918U1, including boot-safety scenarios. They have **not yet been run on a physical S23 Ultra.** Samsung's SurfaceFlinger can differ from AOSP. Several layers protect against boot loops (below), but keep a way to boot into safe mode, and please [report results](https://github.com/supermegadude/galaxy-display-tuner/issues).
+## Device support
 
----
+| | |
+|---|---|
+| **Verified hardware** | **Galaxy S23 Ultra** (SM-S918U1 / SM-S918B, Snapdragon 8 Gen 2), One UI 9 / Android 17. The maintainer flashed and ran v7.1.0 on a physical device. The v7.2.0 device-detection changes were tested in the simulator, including on the S23 Ultra configuration. |
+| **Broad compatibility** | Any Samsung Galaxy on One UI 9 (Android 17), arm64: Snapdragon, Exynos or MediaTek; fixed 60 Hz, 90 Hz, 120 Hz or variable (LTPO) panels. Capabilities are detected on the device, not assumed. |
+| **Also installs on** | Samsung devices on Android 14–16 (API 34+), with a warning. Same SurfaceFlinger logic, less tested. |
+| **Refused** | Non-Samsung devices, non-arm64 devices, and installs from recovery. |
 
-## Contents
+Only the S23 Ultra has been run on real hardware. Other configurations were exercised in a device simulator that mimics their `getprop` and `dumpsys display` output:
 
-* [What it does](#what-it-does)
-* [Profiles](#profiles)
-* [Install](#install)
-* [Using the WebUI](#using-the-webui)
-* [Architecture](#architecture)
-* [Safety](#safety)
-* [Technical findings: legacy module vs. Android 17](#technical-findings-legacy-module-vs-android-17)
-* [Build from source](#build-from-source)
-* [Credits and license](#credits-and-license)
+* Exynos 2400 with an LTPO 20–120 Hz panel
+* Exynos 1380 at 60/120 Hz
+* Helio G99 at 60/90 Hz
+* a 60 Hz-only MediaTek device
+* a device whose display modes can't be read
 
-## What it does
+Reports from other models are welcome in [Issues](https://github.com/supermegadude/galaxy-display-tuner/issues).
 
-On every frame, SurfaceFlinger wakes the app some time before the next display refresh (vsync) and wakes itself a little later to compose the result. Since Android 12, these wake-ups are set as **work durations**: how long the app and SurfaceFlinger each get before the frame is shown. The app samples touch input when it wakes, so the total budget (*app duration + SF duration*) is roughly the input-to-display latency that SurfaceFlinger adds.
+### How it adapts to each device
 
-* **Shorter budget:** touch input reaches the screen sooner, but each frame has less time to finish, so heavy apps may drop more frames.
-* **Longer budget:** smoother under load, but more latency.
+| What | How it's detected | What depends on it |
+|---|---|---|
+| Panel refresh rates | `dumpsys display` (each `Display.Mode` prints `fps=<rate>`). Read at install and after every boot, then cached in `/data/adb/galaxy_display_tuner/panel.conf` for `post-fs-data`, which runs before the display stack exists. | Which profiles are offered, the Ultra refresh floor, the Efficiency threshold, the WebUI frame budgets and graph lines |
+| SoC | `ro.soc.model`, `ro.soc.manufacturer`, `ro.board.platform` | Shown in the installer, the WebUI and the audit. Profiles do not depend on the chip: SurfaceFlinger timing works the same on Snapdragon, Exynos and MediaTek. |
+| Model | `ro.product.model` | Shown, and marks the verified S23 Ultra. Nothing else is model-specific. |
+| Firmware SurfaceFlinger props | `getprop` on every apply | Abort-condition checks, phase-offset neutralisation, `.experimental` overrides |
+| Samsung Motion smoothness | `settings get secure refresh_rate_mode` | Shown in the audit only; never written |
 
-The module sets these durations at boot from a profile you choose. It checks for the firmware conditions that would crash SurfaceFlinger, and it can optionally hold the panel at 120 Hz. Everything is runtime properties and one settings value: no partition files are overlaid.
+The module writes **no sysfs, touch-controller or vendor nodes** on any device. Everything it changes is a `debug.sf.*` runtime property or `Settings.System.min_refresh_rate`, so there are no hardware-specific writes to guard or skip.
 
 ## Profiles
 
-| Profile | SurfaceFlinger timing (app + SF) | Refresh floor | Notes |
-|---|---|---|---|
-| Efficiency | firmware | adaptive | `frame_rate_multiple_threshold=120`: content below 60 fps does not hold 120 Hz |
-| Balanced (default) | 16.6 + 10.5 = 27.1 ms (~3.3 frames @120 Hz) | adaptive | AOSP/Pixel reference values |
-| Fast | 12.5 + 8.3 = 20.8 ms (2.5 frames) | adaptive | lower touch-to-display latency |
-| Ultra (experimental) | 8.3 + 6.8 = 15.1 ms (~1.8 frames) | 120 Hz | more dropped frames in heavy apps, more battery |
-| Stock | untouched | untouched | module off |
+| Profile | SurfaceFlinger timing (app + SF) | Needs a panel of | Refresh floor | Notes |
+|---|---|---|---|---|
+| Efficiency | firmware | any | adaptive | `frame_rate_multiple_threshold` = panel top rate (max 120). Low-fps video and games stop holding the top rate. No effect on 60 Hz-only panels. |
+| Balanced (default) | 16.6 + 10.5 = 27.1 ms | ≥ 60 Hz | adaptive | Upstream / AOSP-Pixel reference values |
+| Fast | 12.5 + 8.3 = 20.8 ms | ≥ 80 Hz | adaptive | lower touch-to-display latency |
+| Ultra (experimental) | 8.3 + 6.8 = 15.1 ms | ≥ 120 Hz | panel top rate | more dropped frames in heavy apps, more battery |
+| Stock | untouched | any | untouched | module off |
 
-Each profile sets all six durations: `debug.sf.{late,early,earlyGl}.{sf,app}.duration`. The early and earlyGl pairs, used during refresh-rate transitions and GPU composition, get the same or slightly longer values than the late pair. The table in [`common.sh`](common.sh) is the only place profile values are defined.
+**Why profiles need a minimum panel speed.** The durations are absolute times, but a frame lasts 8.3 ms at 120 Hz, 11.1 ms at 90 Hz and 16.7 ms at 60 Hz. A profile is offered only if, at the panel's top rate:
+
+* the app gets at least one full frame (`late app duration` ≥ 0.99 × frame time), and
+* app + SurfaceFlinger together get at least 1.5 frames.
+
+Tighter than that would starve apps of render time and add stutter rather than remove latency. The thresholds come from `profile_required_hz` in [`common.sh`](common.sh):
+
+| Panel | Profiles offered |
+|---|---|
+| 120 Hz and above | all |
+| 90 Hz | Efficiency, Balanced, Fast, Stock |
+| 60 Hz | Efficiency (no effect), Balanced, Stock |
+
+**Enforcement.** The WebUI greys out profiles that don't fit. `apply_profile.sh` refuses them, and the Action button skips them. If a profile that doesn't fit is set by hand in `config.conf`, the module leaves SurfaceFlinger stock and the audit says why. When an update finds the saved profile no longer fits, the installer switches to Balanced.
 
 **When changes apply:**
 
-* **The refresh-rate floor** (Ultra only) applies **immediately** through `settings put system min_refresh_rate`.
-* **SurfaceFlinger timing** applies **after a reboot.** SurfaceFlinger reads its timing props only when it starts. The module sets them immediately, the WebUI shows a reboot banner, and the audit marks those rows *pending* until you reboot. Android 17 has no durable way to change them at runtime: backdoor transaction 1018 only shifts the app wake-up until the next refresh-rate change.
+* **The refresh floor** (Ultra only) applies **immediately**.
+* **SurfaceFlinger timing** applies **after a reboot.** SurfaceFlinger reads its timing props only when it starts. The WebUI shows a reboot banner, and the audit marks those rows *pending*. Android 17 has no durable way to change them at runtime.
 
 Your choice is saved in `/data/adb/galaxy_display_tuner/config.conf` and kept across reboots and module updates.
 
 ## Install
 
-### Requirements
+**Requirements:**
 
-| | |
-|---|---|
-| Root manager | **KernelSU**, **KernelSU-Next**, **APatch** (full WebUI), **Magisk 26+** (no WebUI; config file and Action button), or **MMRL / WebUI X** to open the WebUI on Magisk |
-| Device | Samsung, arm64. Primary target: Galaxy S23 Ultra (SM-S918*) |
-| Android | 14 (API 34) or newer. Built for Android 17 / One UI 9 |
-| Install from | the root manager app. Recovery installs are refused. |
+* **Root manager:**
+  * KernelSU, KernelSU-Next or APatch: full WebUI
+  * Magisk 26+: config file and Action button; open the WebUI with MMRL / WebUI X
+* **Device:** Samsung, arm64, Android 14 (API 34) or newer. Built for Android 17 / One UI 9.
 
-### Steps
+**Steps:**
 
 1. Download `galaxy_display_tuner-<version>.zip` from [Releases](https://github.com/supermegadude/galaxy-display-tuner/releases/latest).
-2. In your root manager, open **Modules → Install from storage** and pick the zip.
-3. Read the installer output. It reports:
-   * the device and platform it detected
-   * whether the firmware sets any phase-offset props that make SurfaceFlinger tuning unsafe
-   * conflicting modules that also set `debug.sf.*`
-4. Reboot.
-5. Open the module's WebUI (KernelSU / APatch: tap the module card) and check that the **Status & fix audit** is all *pass*.
+2. In your root manager: **Modules → Install from storage**. Recovery installs are refused.
+3. Read the installer output:
+   * your device, SoC and panel refresh rates
+   * which profiles this panel can use
+   * any firmware props that make SurfaceFlinger tuning unsafe
+   * conflicting modules
+4. Reboot, open the module's WebUI and check that the **Status & fix audit** is all *pass*.
 
-**Updates:** the module declares an `updateJson`, so KernelSU, APatch and Magisk offer new releases from the module list. Your profile is kept.
+**Updates:** the module declares an `updateJson`, so KernelSU, APatch and Magisk offer new releases in place. Your profile is kept.
 
-**Upgrading from the original `adrenodisplay` module:** no need to uninstall it first. The installer marks it for removal so both don't run at once.
+**Coming from upstream `adrenodisplay`:** no need to uninstall it first. The installer marks it for removal.
 
-**Uninstall:** remove the module in your root manager and reboot. `uninstall.sh` restores `min_refresh_rate` and deletes `/data/adb/galaxy_display_tuner/`.
+**Uninstall:** remove the module and reboot. `uninstall.sh` restores `min_refresh_rate` and deletes `/data/adb/galaxy_display_tuner/`.
 
-### Without the WebUI (Magisk)
+**Without the WebUI:**
 
-* **Action button** (Magisk 28+, KernelSU, APatch): cycles Efficiency → Balanced → Fast → Ultra → Stock and prints whether a reboot is needed.
+* **Action button** (Magisk 28+, KernelSU, APatch): cycles through the profiles that fit this panel.
 * **Shell:** `su -c sh /data/adb/modules/galaxy_display_tuner/apply_profile.sh fast`
 * **Config file:** edit `PROFILE=` in `/data/adb/galaxy_display_tuner/config.conf`, then reboot.
 
 ## Using the WebUI
 
-The WebUI is three local files (`webroot/index.html`, `style.css`, `app.js`). It makes no network requests and loads nothing from a CDN. It talks to the module only through the root manager's `ksu.exec` bridge, and only runs the module's own `apply_profile.sh` and `status.sh`, plus a reboot you confirm.
+Three local files with no network access. The WebUI runs only:
 
-### Profile switcher
+* the module's own `apply_profile.sh` and `status.sh`
+* a reboot you confirm
 
-Tap a profile to apply it through `apply_profile.sh`. Ultra asks for confirmation first. The refresh floor changes at once. A banner offers a reboot when SurfaceFlinger timing still needs one.
+**Header.** Model (marked *verified hardware* on the S23 Ultra), SoC, the panel's refresh range, Android and One UI version.
 
-### Status & fix audit
+**Profile switcher.** Budgets are shown in frames at **your** panel's top rate. Profiles the panel is too slow for are greyed out with the panel speed they need. Ultra asks for confirmation.
 
-`status.sh` reads live state (`getprop`, `settings get system`, `dumpsys SurfaceFlinger --scheduler`) and compares it with what the selected profile should produce:
+**Status & fix audit** (`status.sh`). Reads live state and compares it with what the selected profile should produce:
 
-| Group | What is checked |
+| Group | Checks |
 |---|---|
-| Props | durations-mode flag, all six durations, frame-rate threshold |
-| Running | the durations SurfaceFlinger is actually using, parsed from its scheduler dump |
-| Refresh | `min_refresh_rate` and `peak_refresh_rate` |
+| Device & panel | SoC, detected refresh rates (fixed / adaptive / variable), whether the profile fits the panel, Samsung Motion smoothness setting |
 | Safety | SurfaceFlinger abort conditions, safety standby, bootloop guard, legacy module, conflicting modules |
+| Props | durations-mode flag, all six durations, frame-rate threshold |
+| Running | the durations SurfaceFlinger is actually using (`dumpsys SurfaceFlinger --scheduler`) |
+| Refresh | `min_refresh_rate`, `peak_refresh_rate` |
 
-Each row is *pass*, *fail* (wrong value, or a state that would make SurfaceFlinger abort), *pending* (set, but SurfaceFlinger is still running the boot-time values), *warn* or *info*. The module log is at the bottom.
+Each row is *pass*, *fail*, *pending* (set; reboot needed), *warn* or *info*.
 
-### Speed tests
+**Speed tests**, measured in the WebView:
 
-All of these run inside the WebView and use the panel's real refresh rate:
+* **Frame pacing:** 5 s of `requestAnimationFrame`. Reports:
+  * refresh rate, average fps, jitter (σ), p99, worst frame, dropped frames, smoothness
+  * the share of the panel's top rate the WebView actually got
+  * a graph with reference lines at your panel's top rate and at 60 Hz
+* **Touch latency:** 15 taps, from the kernel touch timestamp (`event.timeStamp`) to the handler and the next two frames. Dragging measures the touch report rate.
+* **Scroll smoothness:** auto-scroll or your own fling.
+* **Before / after:** the latest result of each test, grouped by the timing SurfaceFlinger was running.
 
-* **Frame pacing:** 5 s of `requestAnimationFrame` with a moving ball. Reports:
-  * refresh rate and average fps
-  * frame-time jitter (σ), p99 and worst frame
-  * dropped frames and smoothness %
-  * a live frame-time graph with 8.33 ms (120 Hz) and 16.67 ms (60 Hz) guides
-* **Touch latency:** 15 taps. Uses `event.timeStamp`, which Android WebView sets from the kernel touch event. Reports:
-  * time from the touch event to the page handler
-  * time to the next frame and to the frame after that
-  * dragging shows the touch report rate (through `getCoalescedEvents`)
-* **Scroll smoothness:** a 4 s auto-scroll of a 400-row list, or your own fling. Reports dropped frames and smoothness.
-* **Before / after:** keeps the latest result of each test, grouped by the timing SurfaceFlinger was running at the time. Run the tests, switch profile, reboot, and run them again to compare.
-
-**Limits:** a web page can't see the time the touch controller takes before the kernel event, or what happens after the compositor hands off the frame. Full touch-to-photon latency needs a high-speed camera. The tests do show differences between profiles in refresh rate, frame pacing and input-to-frame latency.
+**Limits:** a web page can't see touch-controller time before the kernel event, or panel scan-out after composition. Full touch-to-photon latency needs a high-speed camera.
 
 ## Architecture
 
 ```
-boot ─► post-fs-data.sh ──► common.sh: apply_sf_props(profile)   (before SurfaceFlinger starts)
-            │  bootloop guard, firmware snapshot
-            ▼
-        service.sh ───────► crash-loop watcher until boot completes
-                            common.sh: apply_refresh(profile)     (settings, after boot)
-                            log live durations, module-list status
-
-WebUI / Action button ─► apply_profile.sh <profile>
-                            save config → restore firmware values → apply_sf_props → apply_refresh
-                            prints sf|refresh|reboot|ok lines for the WebUI
-
-WebUI audit ───────────► status.sh   (read-only: meta|prof|check|log lines)
+install ─► customize.sh ──► checks, detect_panel → panel.conf, profile fit report, config migration
+boot ────► post-fs-data.sh ► bootloop guard, firmware snapshot,
+                             apply_sf_props(profile)   (uses cached panel.conf: before SurfaceFlinger starts)
+           service.sh ─────► crash-loop watcher, detect_panel (refresh cache),
+                             apply_refresh(profile), log live durations, module-list status
+WebUI / Action ► apply_profile.sh <profile>   detect_panel → fit check → save → restore firmware → apply
+WebUI audit ───► status.sh                    read-only report (meta|prof|check|log lines)
 ```
 
 | File | Role |
 |---|---|
-| [`common.sh`](common.sh) | profile table, prop keys, safe apply/restore, shared helpers |
+| [`common.sh`](common.sh) | profile table, panel/SoC detection, fit rule, prop keys, safe apply/restore |
+| [`customize.sh`](customize.sh) | installer checks, device report, legacy cleanup, conflict scan, config migration |
 | [`post-fs-data.sh`](post-fs-data.sh) | bootloop guard, firmware snapshot, applies SF props before SurfaceFlinger starts |
-| [`service.sh`](service.sh) | crash-loop watcher, refresh floor, logs live SF timing |
-| [`apply_profile.sh`](apply_profile.sh) | profile switch used by the WebUI, Action button and shell |
-| [`status.sh`](status.sh) | read-only live audit for the WebUI |
-| [`action.sh`](action.sh) | Action button: cycles profiles |
-| [`customize.sh`](customize.sh) | installer checks, legacy cleanup, conflict scan, config migration |
+| [`service.sh`](service.sh) | crash-loop watcher, panel re-detection, refresh floor, live SF timing log |
+| [`apply_profile.sh`](apply_profile.sh) | profile switch (WebUI, Action button, shell) |
+| [`status.sh`](status.sh) | read-only live audit |
+| [`action.sh`](action.sh) | Action button |
 | [`uninstall.sh`](uninstall.sh) | restores `min_refresh_rate`, removes state |
-| [`config.conf`](config.conf) | config template (live copy in `/data/adb/galaxy_display_tuner/`) |
 | [`webroot/`](webroot) | WebUI |
-| [`build.sh`](build.sh) | reproducible zip build (dev only, not shipped) |
-| [`update.json`](update.json) | update feed for root managers (dev only, not shipped) |
-
-State lives in `/data/adb/galaxy_display_tuner/` (mode 0700): `config.conf`, a snapshot of the firmware's own values (`stock.props`), the boot counter and `tuner.log`. The log is rotated at 64 KB.
+| [`NOTICE`](NOTICE) | upstream attribution |
+| [`build.sh`](build.sh), [`update.json`](update.json), [`.github/`](.github) | build, update feed, CI (not shipped) |
 
 ## Safety
 
-* **No partition overlays.** Everything is a runtime property, gone once the module is removed and the phone reboots. The optional `min_refresh_rate` is restored on profile switch and on uninstall.
-* **SurfaceFlinger abort check.** In durations mode, SurfaceFlinger calls `LOG_ALWAYS_FATAL` if a phase-offset prop is also set (`validateSysprops()`, verified on `android-17.0.0_r2`). Every apply runs this check first:
-  * If `ro.surface_flinger.vsync_*_phase_offset_ns` is set, it can't be changed, so the module stays stock ("standby") and the audit says why.
-  * If `debug.sf.*phase_offset_ns` is set, it is set to `-1`, which SurfaceFlinger treats as unset. Each write is read back. Set `NEUTRALIZE_PHASE_OFFSETS=0` to keep timing stock instead.
-  * The durations-mode flag is set **last**, only after every other write was verified.
-* **Crash-loop self-heal.** If SurfaceFlinger restarts twice before boot completes, the module restores the firmware values and disables itself.
-* **Bootloop guard.** After two boots in a row that don't complete, the third runs stock and the module disables itself.
+* **No partition overlays and no sysfs writes.** Runtime props and one settings value only. Everything is gone after removal and a reboot.
+* **SurfaceFlinger abort check** before every apply. In durations mode SurfaceFlinger `LOG_ALWAYS_FATAL`s if phase offsets are also set (`validateSysprops()`, `android-17.0.0_r2`):
+  * If `ro.*` offsets are set, the module stays stock ("standby").
+  * If `debug.sf.*` offsets are set, they are set to `-1`, with each write read back.
+  * The durations flag is set last.
+* **Panel fit check:** profiles too tight for the panel are refused or left in standby.
+* **Crash-loop self-heal:** if SurfaceFlinger restarts twice before boot completes, the module restores firmware values and disables itself.
+* **Bootloop guard:** after two boots in a row that don't complete, the third runs stock and the module disables itself.
 * **Safe mode** (hold Volume Down during boot) disables every module.
 
-## Technical findings: legacy module vs. Android 17
+## Technical findings: upstream module vs. Android 17
 
-The original module (`adrenodisplay`, v6.99.1, 2023) worked by copying the phone's `/vendor/build.prop` into the module, editing it, and overlaying it back over `/vendor`. Analysing it against the Android 17 display pipeline found:
+The upstream module (`adrenodisplay` v6.99.1, 2023) copied the phone's `/vendor/build.prop` into the module, edited it, and overlaid it back over `/vendor`. Analysed against the Android 17 display pipeline:
 
-| Legacy | Problem on modern Android | Now |
+| Upstream | Problem on modern Android | Now |
 |---|---|---|
-| Copied `/vendor/build.prop` into the module, then deleted every line containing `offset` or `keystore` | The copy is frozen at install time and goes stale after every OTA. Deleting keystore props can break keystore and attestation. | No overlay at all. Runtime props only. The legacy module is flagged for removal on install. |
-| Turned on `debug.sf.use_phase_offsets_as_durations=1` without checks | SurfaceFlinger aborts (boot loop) if the vendor also sets phase offsets | Checked against every abort condition before each apply |
-| Set only 3 of the 6 durations (`late.sf`, `late.app`, `earlyGl.app`) | The other three fall back to members that are read before they are initialised | All six set |
-| No awareness of `.experimental` duration keys | Android 17 reads `<key>.experimental` first when the `use_experimental_work_duration` flag is on, which would hide the module's values | Handled: overrides are updated too when present |
-| `debug.sf.treat_170m_as_sRGB=1` | A colour tweak for BT.601 video, unrelated to smoothness | Removed |
-| `debug.sf.frame_rate_multiple_threshold=120` always on | A power-saving setting (lets 60 fps content drop the panel from 120 Hz), the opposite of a speed tweak | Only in the Efficiency profile |
-| Wrote to `/data/adb/modules_update/$MODID` directly | Breaks on KernelSU and APatch | Uses `$MODPATH` |
-| `cp …/privapp-permissions-platform.xml$NVBASE/…` | Missing space: the copy always failed | Removed (not needed) |
-| `set_perm_recursive $MODPATH 0 0 0777 0777` | World-writable root scripts | Installer defaults (0755 / 0644) |
-| `update-binary` opened a Telegram link on install | Unwanted side effect | Removed (official template) |
-| `service.sh`: `set start vsync`, `[[ … ]]` | Did nothing (sets positional parameters). `[[` is a bashism. | Real service stage: watcher, refresh floor, status |
-| "Uninstall the previous version before updating" | Manual updates | `updateJson` in-place updates; config kept |
+| Copied `/vendor/build.prop`, deleted every line containing `offset` or `keystore`, overlaid it | Stale after every OTA. Deleting keystore props can break keystore and attestation. | Runtime props only |
+| `debug.sf.use_phase_offsets_as_durations=1` with no checks | SurfaceFlinger aborts (boot loop) if the vendor sets phase offsets | Abort conditions checked first |
+| Only 3 of 6 durations set | The rest fall back to members read before they are initialised | All six set. Android 17 `.experimental` overrides handled. |
+| Same timing on every device ("60–120 Hz", "Adreno only") | Fixed durations starve apps on slower panels | Panel detection and a fit rule per profile |
+| `debug.sf.treat_170m_as_sRGB=1` | Video colour tweak, unrelated | Removed |
+| `frame_rate_multiple_threshold=120` always on | A power tweak, and meaningless on panels without 120 Hz | Efficiency only, set to the panel's top rate |
+| Wrote to `modules_update/$MODID` directly | Breaks on KernelSU / APatch | `$MODPATH` |
+| `cp …privapp-permissions-platform.xml$NVBASE/…` | Missing space: always failed | Removed |
+| `set_perm_recursive $MODPATH 0 0 0777 0777` | World-writable root scripts | Installer defaults |
+| `update-binary` opened a Telegram link | Unwanted side effect | Official template |
+| `service.sh`: `set start vsync`, `[[ … ]]` | A no-op, and a bashism | Real service stage |
+| "Uninstall before updating" | Manual updates | `updateJson`; config kept |
 
-Other Android 17 findings the rewrite relies on:
+Other Android 17 facts the rewrite relies on:
 
-* **Configstore is gone.** SurfaceFlinger reads `ro.surface_flinger.*` and `debug.sf.*` props directly, and treats an empty value or `-1` as unset. That is why `-1` safely neutralises a firmware phase offset.
-* **The live durations are printed by `dumpsys SurfaceFlinger --scheduler`** (from `VsyncConfiguration::dump`), not `--vsync`. The audit parses this to show what SurfaceFlinger is really running.
-* **`debug.sf.frame_rate_multiple_threshold` is read when a display registers.** Like the durations, it takes effect after a reboot.
-* **`min_refresh_rate` / `peak_refresh_rate`** in `Settings.System` apply live, which is how the Ultra floor works without a reboot.
+* **Configstore is gone.** SurfaceFlinger reads props directly and treats empty or `-1` as unset.
+* **Live durations are printed under `dumpsys SurfaceFlinger --scheduler`**, not `--vsync`.
+* **`frame_rate_multiple_threshold` T** separates fixed-rate content below T/2 fps from modes at or above T Hz (`RefreshRateSelector.cpp`). It is read at display registration, so a reboot applies it.
+* **One UI 9 reportedly adds low-rate modes** on LTPO panels (20, 26.67 and 40 Hz have been seen on recent flagships). The module only reads them to describe the panel; profile fit uses the top rate.
 
 ## Build from source
 
@@ -205,34 +223,32 @@ Other Android 17 findings the rewrite relies on:
 ./build.sh   # -> dist/galaxy_display_tuner-<version>.zip
 ```
 
-The build stages the module files with fixed permissions and the last commit's timestamp, so the same commit produces a byte-identical zip on macOS and Linux. It fails on:
+The build is reproducible: the same commit gives a byte-identical zip on macOS and Linux. It fails on:
 
 * a missing file
 * CRLF line endings
 * an `update.json` that doesn't match `module.prop`
 
-Dev-only files (`build.sh`, `.github/`, `update.json`, `CHANGELOG.md`) are not shipped.
+CI on every push and pull request:
 
-Every push and pull request runs [the CI workflow](.github/workflows/build.yml):
-
-* ShellCheck on all scripts (POSIX `sh`, style level)
-* a check that `webroot/` has no remote URLs
+* ShellCheck on all scripts
+* a no-remote-URL check on `webroot/`
 * the build itself
 * a zip-layout check
 
-It then uploads the zip as an artifact.
+It then uploads the zip.
 
 **Releasing:**
 
 1. Bump `version` / `versionCode` in `module.prop` and `update.json`.
 2. Add a `CHANGELOG.md` entry.
 3. Commit and tag `vX.Y.Z`.
-4. Attach `./build.sh`'s output to the GitHub Release.
+4. Attach the built zip to the GitHub Release.
 
 ## Credits and license
 
-* **yexCm** and **LeanxModulostk** for the original [DisplayOverclocking](https://github.com/LeanxModulostk/DisplayOverclocking) module and the idea behind it.
-* **topjohnwu** for Magisk and the module installer template.
-* The **KernelSU** team for the WebUI API.
+* **LeanxModulostk** and **yexCm**: the original [DisplayOverclocking](https://github.com/LeanxModulostk/DisplayOverclocking) module, its timing values and the idea this fork builds on.
+* **topjohnwu**: Magisk and the module installer template.
+* **The KernelSU team**: the WebUI API.
 
-Released under the [GNU GPL v3.0](LICENSE). The original project was published without a license; this repository is an independent rewrite that keeps only its concept and default Balanced values, credited above.
+Released under the [GNU GPL v3.0](LICENSE). The upstream project was published without a license; its attribution is kept in [NOTICE](NOTICE) and in this repository's history.

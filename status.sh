@@ -5,7 +5,7 @@
 #
 # Output, one record per line, fields separated by "|":
 #   meta|key|value
-#   prof|name|lateSf|lateApp|earlySf|earlyApp|glSf|glApp|minHz|threshold
+#   prof|name|lateSf|lateApp|earlySf|earlyApp|glSf|glApp|minHz|threshold|requiredHz|fits
 #   check|id|group|label|expected|actual|state|note
 #       state: pass | fail | pending | warn | info
 #   log|line
@@ -18,6 +18,10 @@ SCRIPT_TAG=status
 san() { printf '%s' "$1" | tr '|\n\r' '/  '; }
 meta() { echo "meta|$1|$(san "$2")"; }
 row() { echo "check|$1|$2|$(san "$3")|$(san "$4")|$(san "$5")|$6|$(san "$7")"; }
+
+# Refresh the panel cache when the display stack is up. Read-only for the
+# device: this only updates the module's own cache file.
+boot_completed && detect_panel
 
 profile=$(current_profile)
 boot=$(cat "$BOOT_PROFILE" 2>/dev/null)
@@ -38,6 +42,11 @@ meta booted "$booted"
 meta model "$(getprop ro.product.model)"
 meta platform "$(getprop ro.board.platform)"
 meta soc "$(getprop ro.soc.model)"
+meta soc_label "$(soc_label)"
+meta panel_peak "$(panel_peak)"
+meta panel_min "$(panel_get MIN_HZ)"
+meta panel_rates "$(panel_get RATES)"
+case "$(getprop ro.product.model)" in SM-S918*) meta verified 1 ;; *) meta verified 0 ;; esac
 meta android "$(getprop ro.build.version.release)"
 meta api "$(getprop ro.build.version.sdk)"
 meta oneui "$(getprop ro.build.version.oneui)"
@@ -45,9 +54,39 @@ meta disabled "$([ -f "$MODDIR/disable" ] && echo 1 || echo 0)"
 
 for p in $PROFILES; do
   durs=$(profile_durations "$p") || durs="- - - - - -"
+  fits=0; profile_fits "$p" && fits=1
   # shellcheck disable=SC2086  # split the six values into fields
-  echo "prof|$p|$(echo $durs | tr ' ' '|')|$(profile_min_hz "$p")|$(profile_threshold "$p")"
+  echo "prof|$p|$(echo $durs | tr ' ' '|')|$(profile_min_hz "$p")|$(profile_threshold "$p")|$(profile_required_hz "$p")|$fits"
 done
+
+# --- Device and panel (detected, informational) ---------------------------
+row soc device "SoC" "-" "$(soc_label) ($(getprop ro.board.platform))" info "Profiles do not depend on the chip: SurfaceFlinger timing is the same on Snapdragon, Exynos and MediaTek"
+rates=$(panel_get RATES)
+if [ -n "$rates" ]; then
+  pmin=$(panel_get MIN_HZ); ppk=$(panel_peak)
+  if [ "$pmin" = "$ppk" ]; then kind="fixed $ppk Hz"
+  elif [ "$pmin" -lt 48 ]; then kind="variable $pmin-$ppk Hz (low-rate modes exposed)"
+  else kind="adaptive $pmin-$ppk Hz"; fi
+  row panel device "Panel refresh rates" "-" "$(echo "$rates" | sed 's/ / \/ /g') Hz" info "$kind, as exposed by Android. LTPO panels may also drop lower inside the panel."
+else
+  row panel device "Panel refresh rates" "detected" "unknown" warn "dumpsys display gave no modes. Profiles are judged as on a 60 Hz panel."
+fi
+req=$(profile_required_hz "$profile")
+if [ -z "$req" ]; then
+  row fit device "Profile fits this panel" "any panel" "$profile" pass "This profile keeps firmware timing"
+elif profile_fits "$profile"; then
+  if [ -n "$rates" ]; then
+    row fit device "Profile fits this panel" ">= $req Hz" "$(panel_peak) Hz" pass ""
+  else
+    row fit device "Profile fits this panel" ">= $req Hz" "unknown (judged as 60 Hz)" pass ""
+  fi
+else
+  row fit device "Profile fits this panel" ">= $req Hz" "${rates:+$(panel_peak) Hz}${rates:-unknown (judged as 60 Hz)}" fail "Too tight for this panel: SurfaceFlinger timing stays stock. Pick a profile the WebUI offers."
+fi
+rrm=$(settings get secure refresh_rate_mode 2>/dev/null)
+case "$rrm" in ''|null) ;; *)
+  row rrm device "Samsung Motion smoothness (refresh_rate_mode)" "-" "$rrm" info "One UI's own setting, read only. Standard (60 Hz) can cap what the floor achieves." ;;
+esac
 
 # --- Live SurfaceFlinger properties --------------------------------------
 # Profile-owned keys must hold the profile value; every other managed key
@@ -134,12 +173,13 @@ run_check run_app "SurfaceFlinger: late app duration" "$run_app" "$exp_app"
 
 # --- Refresh rate ---------------------------------------------------------
 min_now=$(settings get system min_refresh_rate 2>/dev/null)
-hz=$(profile_min_hz "$profile")
+hz=""
+profile_fits "$profile" && hz=$(profile_min_hz "$profile")
 if [ "$booted" != 1 ]; then
   row min_refresh refresh "Refresh-rate floor" "${hz:-not forced}" "boot in progress" info ""
 elif [ -n "$hz" ]; then
   if [ "${min_now%.0}" = "$hz" ]; then
-    row min_refresh refresh "Refresh-rate floor" "$hz Hz" "$min_now" pass "Check the Frame pacing test: it should report ~$hz Hz"
+    row min_refresh refresh "Refresh-rate floor" "$hz Hz" "$min_now" pass "The Frame pacing test should report about $hz Hz"
   else
     row min_refresh refresh "Refresh-rate floor" "$hz Hz" "$min_now" fail "min_refresh_rate not set"
   fi

@@ -7,7 +7,7 @@
 SKIPUNZIP=0          # let the installer extract the zip into $MODPATH first
 
 MIN_API=34           # Android 14: same SurfaceFlinger vsync logic, less tested
-TARGET_API=37        # Android 17 / One UI 9: validated against android-17.0.0_r2 source
+TARGET_API=37        # Android 17 / One UI 9: checked against android-17.0.0_r2 source
 
 SCRIPT_TAG=install
 # shellcheck source=common.sh
@@ -35,24 +35,38 @@ case "$(echo "$manufacturer" | tr '[:upper:]' '[:lower:]')" in
   *) abort "! Samsung device required (found '$manufacturer')." ;;
 esac
 
-# ---- Device report ----
+# ---- Device report: everything below is detected, nothing is model-specific ----
 model=$(getprop ro.product.model)
 platform=$(getprop ro.board.platform)
-soc=$(getprop ro.soc.model)
 oneui=$(getprop ro.build.version.oneui)
-ui_print "- Device  : $model ($platform${soc:+ / $soc})"
+ui_print "- Device  : $model"
+ui_print "- SoC     : $(soc_label) ($platform)"
 ui_print "- Android : API $API${oneui:+, One UI build $oneui}"
-
 case "$model" in
-  SM-S918*) ui_print "- Galaxy S23 Ultra: primary target." ;;
-  *)        ui_print "! $model is not the primary target (SM-S918*). Values are untested here." ;;
-esac
-case "$platform" in
-  kalama) ui_print "- Snapdragon 8 Gen 2 (kalama) confirmed." ;;
-  *)      ui_print "! Platform '$platform' is not kalama. SurfaceFlinger tuning is chip-agnostic, but values are untested." ;;
+  SM-S918*) ui_print "- Galaxy S23 Ultra: verified hardware." ;;
 esac
 [ "$API" -ge "$TARGET_API" ] ||
   ui_print "! Built for Android 17 (API $TARGET_API). Older builds use the same SurfaceFlinger checks but are less tested."
+
+# Panel: read the refresh rates Android exposes and offer only the profiles
+# whose frame budget fits the panel's top rate.
+panel_known=0
+if detect_panel; then
+  panel_known=1
+  ui_print "- Panel   : $(panel_get RATES | sed 's/ / \/ /g') Hz (top $(panel_peak) Hz)"
+  for p in $PROFILES; do
+    req=$(profile_required_hz "$p")
+    [ -n "$req" ] || continue
+    if profile_fits "$p"; then
+      ui_print "  $p: available (needs >= $req Hz)"
+    else
+      ui_print "  $p: not available on this panel (needs >= $req Hz)"
+    fi
+  done
+else
+  ui_print "! Could not read display modes. Profiles are judged as on a 60 Hz panel"
+  ui_print "  until the first boot detects the real rates."
+fi
 
 # ---- Pre-flight: same checks post-fs-data repeats on every boot ----
 for k in $FATAL_RO_KEYS; do
@@ -105,7 +119,9 @@ if [ -f "$CONFIG" ]; then
   keep_neutralize=$(conf_get NEUTRALIZE_PHASE_OFFSETS "")
 fi
 cp "$MODPATH/config.conf" "$CONFIG"
-if valid_profile "$keep_profile"; then
+if valid_profile "$keep_profile" && [ "$panel_known" = 1 ] && ! profile_fits "$keep_profile"; then
+  ui_print "- Your profile '$keep_profile' does not fit this panel; using $DEFAULT_PROFILE."
+elif valid_profile "$keep_profile"; then
   conf_set PROFILE "$keep_profile"
   ui_print "- Kept your profile: $keep_profile"
 else
@@ -113,7 +129,7 @@ else
 fi
 case "$keep_neutralize" in 0|1) conf_set NEUTRALIZE_PHASE_OFFSETS "$keep_neutralize" ;; esac
 echo 0 > "$BOOTCOUNT"
-log "Installed $(grep_prop version "$MODPATH/module.prop") on $model, API $API, platform $platform."
+log "Installed $(grep_prop version "$MODPATH/module.prop") on $model ($(soc_label), $platform), API $API, panel rates: $(panel_get RATES || true)."
 
 rm -f "$MODPATH/README.md" "$MODPATH/build.sh"
 # The installer has already applied 0755/0644 to $MODPATH. webroot/ is left

@@ -7,10 +7,10 @@
 const MODULE_ID = 'galaxy_display_tuner';
 const PROFILE_ORDER = ['efficiency', 'balanced', 'fast', 'ultra', 'stock'];
 const PROFILE_COPY = {
-  efficiency: { name: 'Efficiency', desc: 'Firmware frame timing. Content below 60 fps (video, 30 fps games) no longer holds the panel at 120 Hz.' },
+  efficiency: { name: 'Efficiency', desc: 'Firmware frame timing. Low-frame-rate content (video, 30 fps games) no longer holds the panel at its top refresh rate.' },
   balanced: { name: 'Balanced', desc: 'AOSP/Pixel reference frame timing. A safe default.' },
   fast: { name: 'Fast', desc: 'Shorter wake-up budget for lower touch-to-display latency. Small risk of dropped frames in heavy apps.' },
-  ultra: { name: 'Ultra', desc: 'Tightest timing plus a 120 Hz floor. Most responsive and most battery use. Heavy apps and games may stutter.', experimental: true },
+  ultra: { name: 'Ultra', desc: 'Tightest timing, and the panel held at its top refresh rate. Most responsive and most battery use. Heavy apps and games may stutter.', experimental: true },
   stock: { name: 'Stock', desc: 'Module off. Firmware values everywhere.' },
 };
 const HISTORY_KEY = 'gdt.history.v1';
@@ -123,8 +123,8 @@ function parseStatus(text) {
     switch (f[0]) {
       case 'meta': meta[f[1]] = f.slice(2).join('|'); break;
       case 'prof': {
-        const [, name, lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold] = f;
-        profiles[name] = { lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold };
+        const [, name, lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits] = f;
+        profiles[name] = { lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits: fits !== '0' };
         break;
       }
       case 'check': {
@@ -164,12 +164,26 @@ async function loadStatus() {
 /* ------------------------------------------------------------------ */
 /* Rendering                                                            */
 /* ------------------------------------------------------------------ */
+/* Panel top refresh rate as detected on the device (status.sh), or NaN. */
+function panelPeak() {
+  const n = Number(State.meta.panel_peak);
+  return Number.isFinite(n) && n > 0 ? n : NaN;
+}
+
+function panelText() {
+  const m = State.meta;
+  if (!m.panel_peak) return 'panel rates unknown';
+  return m.panel_min && m.panel_min !== m.panel_peak ? `${m.panel_min}–${m.panel_peak} Hz panel` : `${m.panel_peak} Hz panel`;
+}
+
 function renderAll() {
   const m = State.meta;
   $('device-line').textContent = [
-    m.model, m.platform && `${m.platform}${m.soc ? ` / ${m.soc}` : ''}`,
+    m.model && `${m.model}${m.verified === '1' ? ' (verified hardware)' : ''}`,
+    m.soc_label || m.platform, panelText(),
     m.android && `Android ${m.android} (API ${m.api})`, m.oneui && `One UI ${formatOneUi(m.oneui)}`, m.version,
   ].filter(Boolean).join(' · ');
+  renderLegend();
   renderBanner();
   renderProfiles();
   renderAudit();
@@ -225,22 +239,35 @@ function renderProfiles() {
     const copy = PROFILE_COPY[p];
     const selected = m.profile === p;
     const tags = [];
+    const peak = panelPeak();
     if (d.lateSf !== '-') {
       const budget = ms(d.lateSf) + ms(d.lateApp);
-      tags.push(el('span', { class: 'tag', text: `${fmt(budget)} ms budget · ${fmt(budget / (1000 / 120))} frames @120 Hz` }));
+      const frames = Number.isFinite(peak) ? ` · ${fmt(budget / (1000 / peak))} frames @${peak} Hz` : '';
+      tags.push(el('span', { class: 'tag', text: `${fmt(budget)} ms budget${frames}` }));
     } else {
       tags.push(el('span', { class: 'tag', text: p === 'stock' ? 'untouched' : 'firmware timing' }));
     }
-    tags.push(el('span', { class: 'tag', text: d.minHz ? `${d.minHz} Hz floor` : 'adaptive refresh' }));
-    if (d.threshold) tags.push(el('span', { class: 'tag', text: `low-fps content may drop below 120 Hz` }));
+    if (!d.fits) {
+      tags.push(el('span', { class: 'tag exp', text: `needs a ${d.requiredHz} Hz+ panel` }));
+    } else {
+      tags.push(el('span', { class: 'tag', text: d.minHz ? `${d.minHz} Hz floor` : 'adaptive refresh' }));
+    }
+    if (d.threshold) tags.push(el('span', { class: 'tag', text: `content under ${Number(d.threshold) / 2} fps can leave ${d.threshold} Hz` }));
+    else if (p === 'efficiency') tags.push(el('span', { class: 'tag', text: 'no high-rate modes: same as Stock here' }));
     if (copy.experimental) tags.push(el('span', { class: 'tag exp', text: 'experimental' }));
     if (m.boot_profile && sfSignature(p) === sfSignature(m.boot_profile)) {
       tags.push(el('span', { class: 'tag run', text: 'SF running this timing' }));
     }
-    return el('button', {
+    const attrs = {
       class: 'profile', type: 'button', role: 'radio', 'aria-checked': String(selected),
       onclick: () => switchProfile(p),
-    },
+    };
+    if (!d.fits && !selected) {
+      attrs.disabled = '';
+      attrs['aria-disabled'] = 'true';
+      attrs.title = `This panel tops out at ${State.meta.panel_peak || 'an unknown rate'} Hz`;
+    }
+    return el('button', attrs,
     el('div', { class: 'p-top' },
       el('span', { class: 'p-name', text: copy.name }),
       selected ? el('span', { class: 'tag active', text: 'selected' }) : null),
@@ -256,7 +283,7 @@ function renderAudit() {
   const sum = Object.entries(counts).filter(([, n]) => n).map(([s, n]) => el('span', { class: `pill ${s}`, text: `${n} ${s}` }));
   $('audit-summary').replaceChildren(...sum, el('span', { class: 'muted small', text: ` checked ${new Date().toLocaleTimeString()}` }));
 
-  const groups = { safety: 'Safety', props: 'Live SurfaceFlinger properties', running: 'What SurfaceFlinger is running', refresh: 'Refresh rate' };
+  const groups = { device: 'Device & panel', safety: 'Safety', props: 'Live SurfaceFlinger properties', running: 'What SurfaceFlinger is running', refresh: 'Refresh rate' };
   const out = [];
   for (const [g, title] of Object.entries(groups)) {
     const rows = State.checks.filter((c) => c.group === g);
@@ -278,9 +305,15 @@ function renderAudit() {
 /* ------------------------------------------------------------------ */
 async function switchProfile(p) {
   if (State.busy || !PROFILE_ORDER.includes(p) || p === State.meta.profile) return;
+  const d = State.profiles[p];
+  if (d && !d.fits) {
+    Bridge.toast(`${PROFILE_COPY[p].name} needs a ${d.requiredHz} Hz+ panel`);
+    return;
+  }
   if (PROFILE_COPY[p].experimental) {
+    const hold = d && d.minHz ? `holds the panel at ${d.minHz} Hz` : 'holds the panel at its top refresh rate';
     const ok = await UI.confirm('Switch to Ultra?',
-      'Ultra uses the tightest SurfaceFlinger timing and holds 120 Hz. Heavy apps may drop frames and battery use goes up. The module stands down on its own if SurfaceFlinger fails to start.',
+      `Ultra uses the tightest SurfaceFlinger timing and ${hold}. Heavy apps may drop frames and battery use goes up. The module stands down on its own if SurfaceFlinger fails to start.`,
       'Switch');
     if (!ok) return;
   }
@@ -418,17 +451,50 @@ const FrameTest = {
       requestAnimationFrame(tick);
     });
     const st = frameStats(intervals.slice(3)); // skip warm-up frames
-    metricTiles('frame-metrics', [
+    const peak = panelPeak();
+    const tiles = [
       ['refresh (median)', `${fmt(st.hz, 0)} Hz`], ['average fps', fmt(st.fps, 1)],
       ['frame time', `${fmt(st.median, 2)} ms`], ['jitter (σ)', `${fmt(st.jitter, 2)} ms`],
       ['p99 frame', `${fmt(st.p99, 1)} ms`], ['worst frame', `${fmt(st.max, 1)} ms`],
       ['dropped', String(st.dropped)], ['smoothness', `${fmt(st.smooth, 1)} %`],
-    ]);
+    ];
+    if (Number.isFinite(peak)) {
+      tiles.push(['panel top rate', `${peak} Hz`]);
+      tiles.push(['of top rate', `${fmt((100 * st.hz) / peak, 0)} %`]);
+    }
+    metricTiles('frame-metrics', tiles);
+    if (Number.isFinite(peak) && st.hz < peak * 0.9) {
+      const ultra = State.profiles.ultra;
+      const hint = ultra && ultra.fits ? ' Ultra holds the top rate.' : '';
+      $('frame-note').textContent = `This WebView ran at about ${fmt(st.hz, 0)} Hz on a ${peak} Hz panel. One UI adaptive refresh or Motion smoothness set to Standard can cap it.${hint}`;
+    } else {
+      $('frame-note').textContent = '';
+    }
     saveResult('frame', st);
     this.running = false;
     $('frame-btn').disabled = false;
   },
 };
+
+/* Reference lines: the panel's top rate (if detected and above 60) and 60 Hz.
+ * Without a detected panel, 120 Hz and 60 Hz. */
+function refRates() {
+  const peak = panelPeak();
+  const top = Number.isFinite(peak) ? peak : 120;
+  const list = [];
+  if (top > 60) list.push({ hz: top, color: '--g120' });
+  list.push({ hz: 60, color: '--g60' });
+  return list;
+}
+
+function renderLegend() {
+  const parts = [];
+  for (const r of refRates()) {
+    parts.push(el('span', { class: `lg ${r.color === '--g120' ? 'lg-120' : 'lg-60'}` }));
+    parts.push(` ${fmt(1000 / r.hz, 1)} ms (${r.hz} Hz) `);
+  }
+  $('frame-legend').replaceChildren(...parts);
+}
 
 function drawGraph(canvas, intervals) {
   const dpr = window.devicePixelRatio || 1;
@@ -444,8 +510,7 @@ function drawGraph(canvas, intervals) {
     ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
     ctx.beginPath(); ctx.moveTo(0, y(v)); ctx.lineTo(w, y(v)); ctx.stroke(); ctx.setLineDash([]);
   };
-  ref(1000 / 120, css.getPropertyValue('--g120').trim());
-  ref(1000 / 60, css.getPropertyValue('--g60').trim());
+  for (const r of refRates()) ref(1000 / r.hz, css.getPropertyValue(r.color).trim());
   const n = Math.min(intervals.length, Math.floor(w / 2));
   const data = intervals.slice(-n);
   ctx.strokeStyle = css.getPropertyValue('--accent').trim();
@@ -642,6 +707,7 @@ function initTabs() {
 
 function init() {
   initTabs();
+  renderLegend();
   TouchTest.init();
   TouchTest.render();
   ScrollTest.init();

@@ -14,10 +14,11 @@ APPLIED="$STATE_DIR/applied"                  # profile whose props are set righ
 BOOT_PROFILE="$STATE_DIR/boot_profile"        # profile SurfaceFlinger started with this boot
 SKIP_REASON="$STATE_DIR/skip_reason"          # why SF timing was left stock (safety)
 REFRESH_ORIG="$STATE_DIR/min_refresh_rate.orig"
+PANEL="$STATE_DIR/panel.conf"                 # detected display modes (see detect_panel)
 
 LEGACY_ID=adrenodisplay                        # the 2023 DisplayOverclocking module
 
-BASE_DESC="SurfaceFlinger frame-pacing and touch-to-display latency tuning for Samsung Galaxy on One UI 9 (Android 17). Primary target: Galaxy S23 Ultra. Open the WebUI to switch profiles and run the audit and speed tests."
+BASE_DESC="SurfaceFlinger frame-pacing and touch-latency tuning for Samsung Galaxy phones on One UI 9 (Android 17). Adapts to each panel's refresh rates. Verified on Galaxy S23 Ultra. Fork of DisplayOverclocking by LeanxModulostk."
 
 # ---------------------------------------------------------------------------
 # Profiles. This table is the single source of truth: the WebUI reads it
@@ -31,6 +32,8 @@ DEFAULT_PROFILE=balanced
 # The app wakes (app + SF) before vsync, so late app + SF is the steady-state
 # input-sample-to-present budget. One frame at 120 Hz is 8.33 ms.
 # Profiles without durations keep the firmware's SurfaceFlinger timing.
+# Durations are absolute, so a profile only fits panels fast enough for it:
+# see profile_required_hz.
 profile_durations() {
   case "$1" in
     balanced) echo "10500000 16600000 13500000 16600000 13500000 16600000" ;; # 27.1 ms, ~3.3 frames
@@ -41,20 +44,53 @@ profile_durations() {
 }
 
 # Refresh-rate floor via Settings.System.min_refresh_rate (live, no reboot).
-# Empty = One UI adaptive refresh stays in control.
+# Ultra holds the panel at its top detected rate. Empty = One UI adaptive
+# refresh stays in control.
 profile_min_hz() {
   case "$1" in
-    ultra) echo 120 ;;
+    ultra) panel_peak ;;
   esac
 }
 
-# debug.sf.frame_rate_multiple_threshold: with 120, content below 60 fps is
-# not scored at 120 Hz modes, so video and 30 fps games do not hold the panel
-# at 120 Hz (RefreshRateSelector.cpp). Read at SurfaceFlinger start.
+# debug.sf.frame_rate_multiple_threshold T: fixed-rate content below T/2 fps
+# is scored separately for modes at or above T Hz, so video and 30 fps games
+# stop holding the panel at its top rate (RefreshRateSelector.cpp,
+# android-17.0.0_r2). Read at SurfaceFlinger start. T follows the panel:
+# its top rate, capped at 120. A panel with no mode above 60 Hz has nothing
+# to save, so the profile leaves the key alone there.
 profile_threshold() {
   case "$1" in
-    efficiency) echo 120 ;;
+    efficiency)
+      _pk=$(panel_peak)
+      if [ -n "$_pk" ] && [ "$_pk" -gt 60 ]; then
+        if [ "$_pk" -gt 120 ]; then echo 120; else echo "$_pk"; fi
+      fi ;;
   esac
+}
+
+# Lowest panel refresh rate (Hz) a profile's durations are safe at: the app
+# must get at least one full frame (late app >= 0.99 period) and app + SF at
+# least 1.5 frames, both at the panel's top rate. Prints nothing for profiles
+# that keep firmware timing. Integer maths in microseconds (mksh is 32-bit).
+#   balanced -> 60   fast -> 80   ultra -> 120
+profile_required_hz() {
+  _d=$(profile_durations "$1") || return 0
+  # shellcheck disable=SC2086  # split the duration list
+  set -- $_d
+  _app=$(($2 / 1000))
+  _tot=$((($1 + $2) / 1000))
+  _a=$(((990000 + _app - 1) / _app))
+  _b=$(((1500000 + _tot - 1) / _tot))
+  if [ "$_a" -ge "$_b" ]; then echo "$_a"; else echo "$_b"; fi
+}
+
+# True when the profile suits this panel. Unknown panel -> judged as 60 Hz,
+# the most conservative case, until detection succeeds.
+profile_fits() {
+  _req=$(profile_required_hz "$1")
+  [ -z "$_req" ] && return 0
+  _pk=$(panel_peak)
+  [ "${_pk:-60}" -ge "$_req" ]
 }
 
 # What SurfaceFlinger must restart to pick up. Equal signatures = no reboot needed.
@@ -144,6 +180,96 @@ boot_completed() {
 }
 
 # ---------------------------------------------------------------------------
+# Device capabilities. Nothing here is model-specific: the module reads what
+# the device reports and never writes sysfs or vendor nodes.
+# ---------------------------------------------------------------------------
+
+# "119.99999" -> 120, "26.666666" -> 27, "60.0" -> 60
+hz_round() {
+  _i=${1%%.*}
+  _f=${1#"$_i"}
+  _f=${_f#.}
+  case "$_i" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_f" in [5-9]*) _i=$((_i + 1)) ;; esac
+  echo "$_i"
+}
+
+# Read the display modes Android exposes (Display.Mode prints "fps=<peak>")
+# and cache them in $PANEL. Needs system_server, so it runs at install and
+# after boot; post-fs-data, which runs before the display stack, uses the
+# cache. Returns 1 and keeps the old cache when nothing can be read.
+detect_panel() {
+  _rates=$(dumpsys display 2>/dev/null | grep -o 'fps=[0-9][0-9.]*' | sed 's/^fps=//' |
+    while read -r _f; do
+      _h=$(hz_round "$_f") || continue
+      [ "$_h" -ge 1 ] && [ "$_h" -le 1000 ] && echo "$_h"
+    done | sort -n -u | tr '\n' ' ')
+  _rates=${_rates% }
+  [ -n "$_rates" ] || return 1
+  mkdir -p "$STATE_DIR"
+  {
+    echo "PEAK_HZ=${_rates##* }"
+    echo "MIN_HZ=${_rates%% *}"
+    echo "RATES=$_rates"
+  } > "$PANEL.tmp" && mv -f "$PANEL.tmp" "$PANEL"
+}
+
+panel_get() {
+  sed -n "s/^$1=//p" "$PANEL" 2>/dev/null | head -n 1
+}
+
+# Top refresh rate in Hz, or nothing when it has never been detected.
+panel_peak() {
+  _pv=$(panel_get PEAK_HZ)
+  case "$_pv" in ''|*[!0-9]*) return 0 ;; esac
+  echo "$_pv"
+}
+
+# "this panel tops out at 90 Hz", or why that is not known.
+panel_desc() {
+  _pd=$(panel_peak)
+  if [ -n "$_pd" ]; then
+    echo "this panel tops out at $_pd Hz"
+  else
+    echo "this panel's refresh rates are not detected yet, so it is judged as 60 Hz"
+  fi
+}
+
+# Human-readable SoC name from the model number the device reports.
+# Unknown models fall back to vendor family + raw model.
+soc_label() {
+  _sm=$(getprop ro.soc.model | tr '[:lower:]' '[:upper:]')
+  _sv=$(getprop ro.soc.manufacturer | tr '[:upper:]' '[:lower:]')
+  _sp=$(getprop ro.board.platform)
+  case "$_sm" in
+    SM8450) echo "Snapdragon 8 Gen 1"; return ;;
+    SM8475) echo "Snapdragon 8+ Gen 1"; return ;;
+    SM8550) echo "Snapdragon 8 Gen 2"; return ;;
+    SM8650) echo "Snapdragon 8 Gen 3"; return ;;
+    SM8750) echo "Snapdragon 8 Elite"; return ;;
+    SM8850) echo "Snapdragon 8 Elite Gen 5"; return ;;
+    SM7325) echo "Snapdragon 778G"; return ;;
+    SM6375) echo "Snapdragon 695"; return ;;
+    S5E9925) echo "Exynos 2200"; return ;;
+    S5E9945) echo "Exynos 2400"; return ;;
+    S5E9955) echo "Exynos 2500"; return ;;
+    S5E8825) echo "Exynos 1280"; return ;;
+    S5E8835) echo "Exynos 1380"; return ;;
+    S5E8845) echo "Exynos 1480"; return ;;
+    MT6789) echo "Helio G99"; return ;;
+    MT6835) echo "Dimensity 6100+"; return ;;
+  esac
+  case "$_sv:$_sm:$_sp" in
+    qti*|qualcomm*|*:SM*) _fam=Snapdragon ;;
+    samsung*|slsi*|*:S5E*|*:s5e*) _fam=Exynos ;;
+    mediatek*|mtk*|*:MT*|*:mt*) _fam=MediaTek ;;
+    *) _fam="" ;;
+  esac
+  _raw=${_sm:-$_sp}
+  echo "${_fam:+$_fam }${_raw:-unknown SoC}"
+}
+
+# ---------------------------------------------------------------------------
 # Firmware snapshot and restore
 # ---------------------------------------------------------------------------
 snapshot_stock() {
@@ -191,6 +317,14 @@ apply_sf_props() {
     echo "$_p" > "$APPLIED"
     log "Profile $_p: SurfaceFlinger timing left at firmware values${_thr:+, $THRESHOLD_KEY=$_thr}."
     return 0
+  fi
+
+  # Durations too tight for this panel's frame time would starve apps.
+  if ! profile_fits "$_p"; then
+    _pk=$(panel_peak)
+    echo "$_p needs a panel of at least $(profile_required_hz "$_p") Hz; $(panel_desc)" > "$SKIP_REASON"
+    log "SKIP $_p: $(cat "$SKIP_REASON")."
+    return 1
   fi
 
   # Read-only phase offsets cannot be cleared without editing vendor props.
@@ -250,7 +384,8 @@ apply_sf_props() {
 # Refresh-rate floor. Needs the settings provider (after boot completes).
 # ---------------------------------------------------------------------------
 apply_refresh() {
-  _hz=$(profile_min_hz "$1")
+  _hz=""
+  profile_fits "$1" && _hz=$(profile_min_hz "$1")
   if [ -n "$_hz" ]; then
     [ -f "$REFRESH_ORIG" ] || settings get system min_refresh_rate > "$REFRESH_ORIG"
     settings put system min_refresh_rate "$_hz"
@@ -269,7 +404,9 @@ apply_refresh() {
 
 set_status() {
   [ -f "$MODDIR/module.prop" ] || return 0
-  sed -i "s|^description=.*|description=[$1] $BASE_DESC|" "$MODDIR/module.prop"
+  # Drop characters that are special in the sed replacement below.
+  _st=$(printf '%s' "$1" | tr -d '&|\134')
+  sed -i "s|^description=.*|description=[$_st] $BASE_DESC|" "$MODDIR/module.prop"
 }
 
 # Status text for the root manager's module list.
@@ -277,7 +414,7 @@ refresh_status() {
   _p=$(current_profile)
   _boot=$(cat "$BOOT_PROFILE" 2>/dev/null)
   if [ -f "$SKIP_REASON" ]; then
-    set_status "Standby ($_p): SF timing left stock for safety - see WebUI audit"
+    set_status "Standby ($_p): SF timing left stock - $(cat "$SKIP_REASON")"
   elif [ -n "$_boot" ] && [ "$(sf_signature "$_p")" != "$(sf_signature "$_boot")" ]; then
     set_status "Profile $_p selected - reboot to apply SurfaceFlinger timing"
   else

@@ -19,6 +19,13 @@ if ! valid_profile "$new"; then
   exit 2
 fi
 
+# Judge the profile against the panel as it is now.
+boot_completed && detect_panel
+if ! profile_fits "$new"; then
+  echo "error|$new needs a panel of at least $(profile_required_hz "$new") Hz; $(panel_desc)"
+  exit 3
+fi
+
 mkdir -p "$STATE_DIR"
 old=$(current_profile)
 conf_set PROFILE "$new"

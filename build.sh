@@ -32,6 +32,7 @@ webroot/index.html
 webroot/style.css
 webroot/app.js
 README.md
+NOTICE
 LICENSE"
 
 for f in $files; do

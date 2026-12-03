@@ -55,11 +55,12 @@
       </div>
 
       <div class="tab" id="tab-frame" role="tabpanel">
-        <p class="muted small">Runs a 5 s animation and records every frame interval. It shows the real refresh rate this WebView gets and how evenly frames arrive.</p>
+        <p class="muted small">Runs a 5 s animation and records every frame interval. It shows the real refresh rate this WebView gets, compared with the panel's detected top rate, and how evenly frames arrive.</p>
         <div class="stage" id="frame-stage"><div class="ball" id="ball"></div></div>
         <canvas id="frame-graph" class="graph" height="140" aria-label="Frame-time graph"></canvas>
-        <div class="legend small muted"><span class="lg lg-120"></span>8.3 ms (120 Hz) <span class="lg lg-60"></span>16.7 ms (60 Hz)</div>
+        <div class="legend small muted" id="frame-legend"></div>
         <div class="metrics" id="frame-metrics"></div>
+        <p class="muted small" id="frame-note"></p>
         <button class="btn" id="frame-btn" type="button">Start 5 s test</button>
       </div>
 

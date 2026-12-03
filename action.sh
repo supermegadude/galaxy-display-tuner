@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # Galaxy Display Tuner: Action button (Magisk 28+, KernelSU, APatch).
-# Cycles efficiency -> balanced -> fast -> ultra -> stock and applies it now.
+# Cycles efficiency -> balanced -> fast -> ultra -> stock and applies it now,
+# skipping profiles this panel is too slow for.
 # The WebUI (KernelSU / APatch) offers the same switch plus audit and speed tests.
 
 MODDIR=${0%/*}
@@ -8,14 +9,23 @@ SCRIPT_TAG=action
 # shellcheck source=common.sh
 . "$MODDIR/common.sh"
 
+boot_completed && detect_panel
+
+next_of() {
+  case "$1" in
+    efficiency) echo balanced ;;
+    balanced)   echo fast ;;
+    fast)       echo ultra ;;
+    ultra)      echo stock ;;
+    *)          echo efficiency ;;
+  esac
+}
+
 current=$(current_profile)
-case "$current" in
-  efficiency) next=balanced ;;
-  balanced)   next=fast ;;
-  fast)       next=ultra ;;
-  ultra)      next=stock ;;
-  *)          next=efficiency ;;
-esac
+next=$(next_of "$current")
+while ! profile_fits "$next"; do
+  next=$(next_of "$next")
+done
 
 echo "Galaxy Display Tuner"
 echo "--------------------"

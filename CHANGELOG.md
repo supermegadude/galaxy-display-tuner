@@ -1,5 +1,36 @@
 # Changelog
 
+## v7.2.0
+
+**Fork lineage**
+* This repository is now a GitHub fork of [LeanxModulostk/DisplayOverclocking](https://github.com/LeanxModulostk/DisplayOverclocking), with the upstream history kept as an ancestor of `main`.
+* Attribution is in a new `NOTICE` file (also shipped in the zip), at the top of the README, and in `module.prop`.
+
+**All Samsung One UI 9 devices**
+* **Panel detection:** the panel's refresh rates are read from `dumpsys display` at install and after every boot. They are cached for `post-fs-data`.
+* **Panel-aware profiles:**
+  * each profile has a minimum panel speed (Balanced ≥ 60 Hz, Fast ≥ 80 Hz, Ultra ≥ 120 Hz), so apps always get at least one full frame
+  * the WebUI greys out profiles that don't fit, `apply_profile.sh` refuses them, and the Action button skips them
+  * a profile set by hand that doesn't fit leaves SurfaceFlinger stock
+  * an update switches a saved profile that no longer fits to Balanced
+* **Panel-derived values:**
+  * the Ultra floor follows the panel's top rate instead of a fixed 120 Hz
+  * the Efficiency `frame_rate_multiple_threshold` follows the panel's top rate (max 120); it has no effect on 60 Hz-only panels
+* **SoC detection:** Snapdragon, Exynos and MediaTek names come from `ro.soc.model`. They are shown in the installer, the WebUI and the audit. No chip-specific code paths.
+* **Installer:** the S23 Ultra / kalama checks are replaced with a detected device, SoC and panel report and per-profile availability.
+* **WebUI:**
+  * device line with SoC and panel range
+  * frame budgets in frames at the device's own top rate
+  * graph reference lines at the panel's top rate
+  * the frame test reports the share of the panel's top rate achieved
+  * new audit group "Device & panel": SoC, refresh rates, profile fit, Samsung Motion smoothness (read only)
+* **Verified hardware:** the maintainer ran v7.1.0 on a Galaxy S23 Ultra on One UI 9. This release's detection code was tested in a device simulator on the S23 Ultra configuration and on:
+  * Exynos 2400 LTPO 20–120 Hz
+  * Exynos 1380 60/120 Hz
+  * Helio G99 60/90 Hz
+  * 60 Hz-only MediaTek
+  * display modes unreadable
+
 ## v7.1.0
 
 First release of the One UI 9 rewrite, published as Galaxy Display Tuner (module id `galaxy_display_tuner`). It replaces the 2023 `adrenodisplay` module (v6.99.1).
@@ -29,5 +60,5 @@ First release of the One UI 9 rewrite, published as Galaxy Display Tuner (module
 * the no-op `service.sh`
 
 **Known limits**
-* Not yet tested on a physical Galaxy S23 Ultra. It was verified against AOSP `android-17.0.0_r2` and a simulated SM-S918U1.
+* At release time it had been checked against AOSP `android-17.0.0_r2` and a simulated SM-S918U1. The maintainer has since run v7.1.0 on a physical S23 Ultra.
 * SurfaceFlinger timing changes need a reboot. Android 17 has no durable runtime path.

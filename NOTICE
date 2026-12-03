@@ -1,0 +1,34 @@
+Galaxy Display Tuner (One UI 9)
+Copyright (C) 2026 supermegadude
+Licensed under the GNU General Public License v3.0 (see LICENSE).
+
+This project is a fork and derivative work of DisplayOverclocking:
+  https://github.com/LeanxModulostk/DisplayOverclocking
+  Published by LeanxModulostk; module author credited upstream as yexCm.
+  Upstream module: id "adrenodisplay", version 6.99.1 (2023).
+  Upstream was published without a license. Its git history is preserved in
+  this repository's history (merged as an ancestor of this fork's main branch).
+
+Carried over from upstream:
+  - The idea: lower touch-to-display latency on Android by switching
+    SurfaceFlinger to work-duration mode (debug.sf.use_phase_offsets_as_durations).
+  - The default timing values, kept as the "Balanced" profile:
+      debug.sf.late.sf.duration=10500000
+      debug.sf.late.app.duration=16600000
+      debug.sf.earlyGl.app.duration=16600000
+  - debug.sf.frame_rate_multiple_threshold, kept in the "Efficiency" profile.
+  - The Magisk module layout (META-INF installer, module.prop, customize.sh,
+    service.sh). The installer is the official Magisk module template.
+
+Rewritten or added in this fork (no upstream code remains in these files):
+  - All shell scripts: profiles, panel and SoC detection, abort-condition
+    checks, crash-loop self-heal, bootloop guard, live profile switching,
+    the status audit, the Action button, uninstall cleanup.
+  - The WebUI (webroot/): profile switcher, audit, speed tests.
+  - The build script, CI workflow and update feed.
+
+Removed from upstream: the /vendor/build.prop copy-and-overlay (including the
+deletion of keystore lines), debug.sf.treat_170m_as_sRGB, 0777 permissions,
+and the Telegram link opened during install.
+
+Magisk module template: Copyright (C) topjohnwu, GPL-3.0.

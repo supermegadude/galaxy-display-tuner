@@ -188,3 +188,4 @@ details summary::after { content: " ▾"; color: var(--muted); }
   max-width: calc(100% - 40px);
 }
 [hidden] { display: none !important; }
+.profile[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
