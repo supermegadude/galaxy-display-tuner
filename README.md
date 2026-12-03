@@ -23,6 +23,9 @@
 
 A root module that tunes SurfaceFlinger frame pacing and touch-to-display latency on **Samsung Galaxy phones and tablets running One UI 9 (Android 17)**. It reads each device's refresh rates and SoC at install and boot, and offers only the profiles that suit that panel.
 
+> [!WARNING]
+> **Disclaimer: use at your own risk.** Rooting your phone and flashing modules already carry risk. I am not responsible for any harm to your device: bricks, boot loops, data loss, a tripped Knox flag, a voided warranty, or anything else that happens from using this module. The safety checks reduce the risk but can't remove it. Back up your data and know how to boot into safe mode (hold Volume Down during boot) before you install. This software comes with no warranty, as stated in sections 15–16 of the [GPL-3.0](LICENSE).
+
 ## Device support
 
 | | |
