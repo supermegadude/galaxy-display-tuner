@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Galaxy Display Tuner</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <h1>Galaxy Display Tuner</h1>
+      <p class="sub" id="device-line">Reading device…</p>
+    </div>
+    <span class="chip" id="bridge-chip">…</span>
+  </header>
+
+  <main>
+    <div class="banner" id="banner" hidden>
+      <div>
+        <strong id="banner-title"></strong>
+        <p id="banner-text"></p>
+      </div>
+      <button class="btn" id="reboot-btn" type="button">Reboot</button>
+    </div>
+
+    <section class="card" aria-labelledby="h-profiles">
+      <div class="card-head">
+        <h2 id="h-profiles">Profile</h2>
+        <span class="muted small" id="profile-note"></span>
+      </div>
+      <div class="profiles" id="profiles" role="radiogroup" aria-labelledby="h-profiles"></div>
+      <p class="muted small">The refresh-rate floor applies immediately. SurfaceFlinger frame timing is read only when it starts, so timing changes apply after a reboot. Your choice is saved across reboots and module updates.</p>
+    </section>
+
+    <section class="card" aria-labelledby="h-audit">
+      <div class="card-head">
+        <h2 id="h-audit">Status &amp; fix audit</h2>
+        <button class="btn ghost" id="audit-btn" type="button">Re-run</button>
+      </div>
+      <div class="summary" id="audit-summary"></div>
+      <div id="audit-list" class="audit"></div>
+      <p class="muted small">Every row reads live device state (getprop, settings, dumpsys SurfaceFlinger) through the root bridge and compares it with what the selected profile should produce.</p>
+    </section>
+
+    <section class="card" aria-labelledby="h-speed">
+      <div class="card-head">
+        <h2 id="h-speed">Speed &amp; responsiveness tests</h2>
+      </div>
+      <div class="seg" role="tablist" aria-label="Tests">
+        <button role="tab" type="button" class="seg-btn" aria-selected="true" data-tab="frame">Frame pacing</button>
+        <button role="tab" type="button" class="seg-btn" aria-selected="false" data-tab="touch">Touch</button>
+        <button role="tab" type="button" class="seg-btn" aria-selected="false" data-tab="scroll">Scroll</button>
+      </div>
+
+      <div class="tab" id="tab-frame" role="tabpanel">
+        <p class="muted small">Runs a 5 s animation and records every frame interval. It shows the real refresh rate this WebView gets and how evenly frames arrive.</p>
+        <div class="stage" id="frame-stage"><div class="ball" id="ball"></div></div>
+        <canvas id="frame-graph" class="graph" height="140" aria-label="Frame-time graph"></canvas>
+        <div class="legend small muted"><span class="lg lg-120"></span>8.3 ms (120 Hz) <span class="lg lg-60"></span>16.7 ms (60 Hz)</div>
+        <div class="metrics" id="frame-metrics"></div>
+        <button class="btn" id="frame-btn" type="button">Start 5 s test</button>
+      </div>
+
+      <div class="tab" id="tab-touch" role="tabpanel" hidden>
+        <p class="muted small">Tap the pad 15 times. Each tap is timed from the kernel touch timestamp (event.timeStamp) to the page handler and to the next two frames. A drag across the pad measures the touch report rate.</p>
+        <div class="pad" id="touch-pad" aria-label="Touch test pad">
+          <span id="touch-pad-label">Tap here</span>
+        </div>
+        <div class="metrics" id="touch-metrics"></div>
+        <div class="row-btns">
+          <button class="btn ghost" id="touch-reset" type="button">Reset</button>
+        </div>
+      </div>
+
+      <div class="tab" id="tab-scroll" role="tabpanel" hidden>
+        <p class="muted small">Auto-scroll drives the list for 4 s and counts dropped frames. Or fling the list yourself and recording starts on its own.</p>
+        <div class="scroller" id="scroller"></div>
+        <div class="metrics" id="scroll-metrics"></div>
+        <button class="btn" id="scroll-btn" type="button">Auto-scroll 4 s</button>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="h-compare">
+      <div class="card-head">
+        <h2 id="h-compare">Before / after</h2>
+        <button class="btn ghost" id="history-clear" type="button">Clear</button>
+      </div>
+      <p class="muted small">Latest result of each test, grouped by the profile SurfaceFlinger was running at the time. Run the tests, switch profile, reboot, and run them again.</p>
+      <div class="table-wrap"><table class="compare" id="compare"></table></div>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary><h2 class="inline">Module log</h2></summary>
+        <pre class="log" id="log"></pre>
+      </details>
+    </section>
+  </main>
+
+  <div class="modal" id="modal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title"></h3>
+      <p id="modal-text"></p>
+      <div class="row-btns">
+        <button class="btn ghost" id="modal-cancel" type="button">Cancel</button>
+        <button class="btn" id="modal-ok" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+# Build output (release zips are attached to GitHub Releases, not committed)
+dist/
+*.zip
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# Local Claude Code settings
+.claude/

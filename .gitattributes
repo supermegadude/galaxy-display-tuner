@@ -1,0 +1,6 @@
+# Android's /system/bin/sh cannot run scripts with CRLF line endings.
+* text=auto eol=lf
+*.sh text eol=lf
+META-INF/com/google/android/update-binary text eol=lf
+META-INF/com/google/android/updater-script text eol=lf
+*.zip binary

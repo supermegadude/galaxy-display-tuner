@@ -1,0 +1,7 @@
+id=galaxy_display_tuner
+name=Galaxy Display Tuner (One UI 9)
+version=v7.1.0
+versionCode=710
+author=supermegadude (One UI 9 rewrite), yexCm & LeanxModulostk (original)
+description=SurfaceFlinger frame-pacing and touch-to-display latency tuning for Samsung Galaxy on One UI 9 (Android 17). Primary target: Galaxy S23 Ultra. Open the WebUI to switch profiles and run the audit and speed tests.
+updateJson=https://raw.githubusercontent.com/supermegadude/galaxy-display-tuner/main/update.json

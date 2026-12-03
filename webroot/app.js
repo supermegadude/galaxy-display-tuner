@@ -1,0 +1,662 @@
+/* Galaxy Display Tuner WebUI.
+ * Runs inside the KernelSU / APatch module WebView (also MMRL / WebUI X).
+ * No network access, no external dependencies.
+ */
+'use strict';
+
+const MODULE_ID = 'galaxy_display_tuner';
+const PROFILE_ORDER = ['efficiency', 'balanced', 'fast', 'ultra', 'stock'];
+const PROFILE_COPY = {
+  efficiency: { name: 'Efficiency', desc: 'Firmware frame timing. Content below 60 fps (video, 30 fps games) no longer holds the panel at 120 Hz.' },
+  balanced: { name: 'Balanced', desc: 'AOSP/Pixel reference frame timing. A safe default.' },
+  fast: { name: 'Fast', desc: 'Shorter wake-up budget for lower touch-to-display latency. Small risk of dropped frames in heavy apps.' },
+  ultra: { name: 'Ultra', desc: 'Tightest timing plus a 120 Hz floor. Most responsive and most battery use. Heavy apps and games may stutter.', experimental: true },
+  stock: { name: 'Stock', desc: 'Module off. Firmware values everywhere.' },
+};
+const HISTORY_KEY = 'gdt.history.v1';
+
+/* ------------------------------------------------------------------ */
+/* Root bridge: same contract as the `kernelsu` npm package exec().     */
+/* ------------------------------------------------------------------ */
+const Bridge = (() => {
+  const ksu = window.ksu;
+  const native = !!ksu && typeof ksu.exec === 'function';
+  let seq = 0;
+
+  function exec(command, timeoutMs = 30000) {
+    return new Promise((resolve) => {
+      if (!native) {
+        resolve({ errno: -1, stdout: '', stderr: 'Root bridge not available' });
+        return;
+      }
+      const cb = `gdt_exec_cb_${Date.now()}_${seq++}`;
+      const timer = setTimeout(() => {
+        delete window[cb];
+        resolve({ errno: -2, stdout: '', stderr: 'Timed out' });
+      }, timeoutMs);
+      window[cb] = (errno, stdout, stderr) => {
+        clearTimeout(timer);
+        delete window[cb];
+        resolve({ errno: Number(errno), stdout: String(stdout || ''), stderr: String(stderr || '') });
+      };
+      try {
+        ksu.exec(command, JSON.stringify({}), cb);
+      } catch (err) {
+        clearTimeout(timer);
+        delete window[cb];
+        resolve({ errno: -3, stdout: '', stderr: String(err) });
+      }
+    });
+  }
+
+  function moduleDir() {
+    try {
+      const info = JSON.parse(ksu.moduleInfo());
+      if (info && typeof info.moduleDir === 'string' && /^\/[\w./-]+$/.test(info.moduleDir)) return info.moduleDir;
+    } catch (_) { /* fall through */ }
+    return `/data/adb/modules/${MODULE_ID}`;
+  }
+
+  function toast(msg) {
+    if (native && typeof ksu.toast === 'function') {
+      try { ksu.toast(msg); return; } catch (_) { /* fall through */ }
+    }
+    UI.toast(msg);
+  }
+
+  return { native, exec, toast, moduleDir: native ? moduleDir() : `/data/adb/modules/${MODULE_ID}` };
+})();
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                        */
+/* ------------------------------------------------------------------ */
+const $ = (id) => document.getElementById(id);
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') node.className = v;
+    else if (k === 'text') node.textContent = v;
+    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) node.append(c);
+  return node;
+}
+const fmt = (n, d = 1) => (Number.isFinite(n) ? n.toFixed(d) : '–');
+const ms = (ns) => Number(ns) / 1e6;
+
+const UI = {
+  toast(msg) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.hidden = false;
+    clearTimeout(UI._t);
+    UI._t = setTimeout(() => { t.hidden = true; }, 2600);
+  },
+  confirm(title, text, okLabel = 'OK') {
+    return new Promise((resolve) => {
+      $('modal-title').textContent = title;
+      $('modal-text').textContent = text;
+      $('modal-ok').textContent = okLabel;
+      $('modal').hidden = false;
+      const done = (v) => {
+        $('modal').hidden = true;
+        $('modal-ok').onclick = null;
+        $('modal-cancel').onclick = null;
+        resolve(v);
+      };
+      $('modal-ok').onclick = () => done(true);
+      $('modal-cancel').onclick = () => done(false);
+    });
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* Module state (from status.sh)                                        */
+/* ------------------------------------------------------------------ */
+const State = { meta: {}, profiles: {}, checks: [], log: [], busy: false };
+
+function parseStatus(text) {
+  const meta = {}; const profiles = {}; const checks = []; const log = [];
+  for (const line of text.split('\n')) {
+    const f = line.split('|');
+    switch (f[0]) {
+      case 'meta': meta[f[1]] = f.slice(2).join('|'); break;
+      case 'prof': {
+        const [, name, lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold] = f;
+        profiles[name] = { lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold };
+        break;
+      }
+      case 'check': {
+        const [, id, group, label, expected, actual, state, note] = f;
+        checks.push({ id, group, label, expected, actual, state, note });
+        break;
+      }
+      case 'log': log.push(f.slice(1).join('|')); break;
+      default: break;
+    }
+  }
+  return { meta, profiles, checks, log };
+}
+
+function sfSignature(p) {
+  const d = State.profiles[p];
+  if (!d) return '';
+  return [d.lateSf, d.lateApp, d.earlySf, d.earlyApp, d.glSf, d.glApp, d.threshold].join(',');
+}
+
+async function loadStatus() {
+  if (!Bridge.native) {
+    renderNoBridge();
+    return;
+  }
+  $('audit-btn').disabled = true;
+  const r = await Bridge.exec(`sh ${Bridge.moduleDir}/status.sh`);
+  $('audit-btn').disabled = false;
+  if (r.errno !== 0 && !r.stdout) {
+    $('audit-summary').replaceChildren(el('span', { class: 'chip bad', text: `status.sh failed (${r.errno}): ${r.stderr.trim()}` }));
+    return;
+  }
+  Object.assign(State, parseStatus(r.stdout));
+  renderAll();
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering                                                            */
+/* ------------------------------------------------------------------ */
+function renderAll() {
+  const m = State.meta;
+  $('device-line').textContent = [
+    m.model, m.platform && `${m.platform}${m.soc ? ` / ${m.soc}` : ''}`,
+    m.android && `Android ${m.android} (API ${m.api})`, m.oneui && `One UI ${formatOneUi(m.oneui)}`, m.version,
+  ].filter(Boolean).join(' · ');
+  renderBanner();
+  renderProfiles();
+  renderAudit();
+  $('log').textContent = State.log.join('\n') || '(empty)';
+  renderCompare();
+}
+
+function formatOneUi(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 10000) return v;
+  return `${Math.floor(n / 10000)}.${Math.floor((n % 10000) / 100)}`;
+}
+
+function renderNoBridge() {
+  $('bridge-chip').textContent = 'No root bridge';
+  $('bridge-chip').className = 'chip bad';
+  $('device-line').textContent = 'Open this page from the KernelSU or APatch module list to manage the module.';
+  $('profile-note').textContent = '';
+  $('profiles').replaceChildren(el('p', { class: 'muted small', text: 'Profile switching needs the root manager WebUI (window.ksu.exec). Speed tests below still work.' }));
+  $('audit-summary').replaceChildren(el('span', { class: 'chip bad', text: 'Audit unavailable: no live device state' }));
+  $('audit-list').replaceChildren();
+  $('audit-btn').disabled = true;
+  renderCompare();
+}
+
+function renderBanner() {
+  const m = State.meta;
+  const b = $('banner');
+  b.classList.remove('danger');
+  if (m.disabled === '1') {
+    b.hidden = false;
+    b.classList.add('danger');
+    $('banner-title').textContent = 'Module disabled by its safety guard';
+    $('banner-text').textContent = 'The bootloop guard or crash-loop watcher stood the module down. Check the audit and log, then re-enable it in your root manager.';
+    $('reboot-btn').hidden = true;
+  } else if (m.reboot_needed === '1') {
+    b.hidden = false;
+    $('banner-title').textContent = 'Reboot to apply SurfaceFlinger timing';
+    $('banner-text').textContent = `SurfaceFlinger is running "${m.boot_profile}" timing; "${m.profile}" is selected. The refresh-rate part is already live.`;
+    $('reboot-btn').hidden = false;
+  } else {
+    b.hidden = true;
+  }
+}
+
+function renderProfiles() {
+  const m = State.meta;
+  $('bridge-chip').textContent = 'Root bridge OK';
+  $('bridge-chip').className = 'chip ok';
+  $('profile-note').textContent = m.skip_reason ? 'Safety standby active' : '';
+  const list = PROFILE_ORDER.filter((p) => State.profiles[p]).map((p) => {
+    const d = State.profiles[p];
+    const copy = PROFILE_COPY[p];
+    const selected = m.profile === p;
+    const tags = [];
+    if (d.lateSf !== '-') {
+      const budget = ms(d.lateSf) + ms(d.lateApp);
+      tags.push(el('span', { class: 'tag', text: `${fmt(budget)} ms budget · ${fmt(budget / (1000 / 120))} frames @120 Hz` }));
+    } else {
+      tags.push(el('span', { class: 'tag', text: p === 'stock' ? 'untouched' : 'firmware timing' }));
+    }
+    tags.push(el('span', { class: 'tag', text: d.minHz ? `${d.minHz} Hz floor` : 'adaptive refresh' }));
+    if (d.threshold) tags.push(el('span', { class: 'tag', text: `low-fps content may drop below 120 Hz` }));
+    if (copy.experimental) tags.push(el('span', { class: 'tag exp', text: 'experimental' }));
+    if (m.boot_profile && sfSignature(p) === sfSignature(m.boot_profile)) {
+      tags.push(el('span', { class: 'tag run', text: 'SF running this timing' }));
+    }
+    return el('button', {
+      class: 'profile', type: 'button', role: 'radio', 'aria-checked': String(selected),
+      onclick: () => switchProfile(p),
+    },
+    el('div', { class: 'p-top' },
+      el('span', { class: 'p-name', text: copy.name }),
+      selected ? el('span', { class: 'tag active', text: 'selected' }) : null),
+    el('div', { class: 'p-desc', text: copy.desc }),
+    el('div', { class: 'p-stats' }, ...tags));
+  });
+  $('profiles').replaceChildren(...list);
+}
+
+function renderAudit() {
+  const counts = { pass: 0, fail: 0, pending: 0, warn: 0, info: 0 };
+  for (const c of State.checks) counts[c.state] = (counts[c.state] || 0) + 1;
+  const sum = Object.entries(counts).filter(([, n]) => n).map(([s, n]) => el('span', { class: `pill ${s}`, text: `${n} ${s}` }));
+  $('audit-summary').replaceChildren(...sum, el('span', { class: 'muted small', text: ` checked ${new Date().toLocaleTimeString()}` }));
+
+  const groups = { safety: 'Safety', props: 'Live SurfaceFlinger properties', running: 'What SurfaceFlinger is running', refresh: 'Refresh rate' };
+  const out = [];
+  for (const [g, title] of Object.entries(groups)) {
+    const rows = State.checks.filter((c) => c.group === g);
+    if (!rows.length) continue;
+    out.push(el('div', { class: 'audit-group', text: title }));
+    for (const c of rows) {
+      out.push(el('div', { class: 'check' },
+        el('span', { class: `pill ${c.state}`, text: c.state }),
+        el('span', { class: 'c-label', text: c.label }),
+        el('span', { class: 'c-vals' }, 'expected ', el('b', { text: c.expected || '–' }), ' · actual ', el('b', { text: c.actual || '–' })),
+        c.note ? el('span', { class: 'c-note', text: c.note }) : el('span')));
+    }
+  }
+  $('audit-list').replaceChildren(...out);
+}
+
+/* ------------------------------------------------------------------ */
+/* Actions                                                              */
+/* ------------------------------------------------------------------ */
+async function switchProfile(p) {
+  if (State.busy || !PROFILE_ORDER.includes(p) || p === State.meta.profile) return;
+  if (PROFILE_COPY[p].experimental) {
+    const ok = await UI.confirm('Switch to Ultra?',
+      'Ultra uses the tightest SurfaceFlinger timing and holds 120 Hz. Heavy apps may drop frames and battery use goes up. The module stands down on its own if SurfaceFlinger fails to start.',
+      'Switch');
+    if (!ok) return;
+  }
+  State.busy = true;
+  document.querySelectorAll('.profile').forEach((b) => { b.disabled = true; });
+  const r = await Bridge.exec(`sh ${Bridge.moduleDir}/apply_profile.sh ${p}`);
+  State.busy = false;
+  const res = {};
+  for (const line of r.stdout.split('\n')) {
+    const [k, ...v] = line.split('|');
+    if (k) res[k] = v.join('|');
+  }
+  if (res.ok === p) {
+    if (res.sf && res.sf.startsWith('standby')) Bridge.toast(`${PROFILE_COPY[p].name}: SF timing left stock for safety`);
+    else if (res.reboot === '1') Bridge.toast(`${PROFILE_COPY[p].name} saved. Reboot to apply SF timing`);
+    else Bridge.toast(`${PROFILE_COPY[p].name} applied`);
+  } else {
+    Bridge.toast(`Switch failed: ${(res.error || r.stderr || `errno ${r.errno}`).trim()}`);
+  }
+  await loadStatus();
+}
+
+async function reboot() {
+  const ok = await UI.confirm('Reboot now?', 'SurfaceFlinger picks up the new frame timing on start. Save your work in other apps first.', 'Reboot');
+  if (!ok) return;
+  await Bridge.exec('/system/bin/svc power reboot || /system/bin/reboot');
+}
+
+/* ------------------------------------------------------------------ */
+/* Statistics                                                           */
+/* ------------------------------------------------------------------ */
+function quantile(sorted, q) {
+  if (!sorted.length) return NaN;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos); const hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+/* Frame intervals (ms) -> pacing metrics. A frame counts as dropped when an
+ * interval spans more than one refresh period (rounded to whole periods). */
+function frameStats(intervals) {
+  if (intervals.length < 2) {
+    return { fps: NaN, hz: NaN, median: NaN, mean: NaN, jitter: NaN, p95: NaN, p99: NaN, max: NaN, dropped: 0, smooth: NaN, frames: intervals.length };
+  }
+  const s = [...intervals].sort((a, b) => a - b);
+  const total = intervals.reduce((a, b) => a + b, 0);
+  const median = quantile(s, 0.5);
+  const mean = total / intervals.length;
+  const sd = Math.sqrt(intervals.reduce((a, b) => a + (b - mean) ** 2, 0) / intervals.length);
+  let dropped = 0;
+  for (const i of intervals) dropped += Math.max(0, Math.round(i / median) - 1);
+  const expected = total / median;
+  return {
+    fps: (intervals.length / total) * 1000,
+    hz: 1000 / median,
+    median, mean, jitter: sd,
+    p95: quantile(s, 0.95), p99: quantile(s, 0.99), max: s[s.length - 1],
+    dropped,
+    smooth: Math.max(0, 100 * (1 - dropped / expected)),
+    frames: intervals.length,
+  };
+}
+
+function metricTiles(target, items) {
+  $(target).replaceChildren(...items.map(([k, v]) => el('div', { class: 'metric' }, el('div', { class: 'v', text: v }), el('div', { class: 'k', text: k }))));
+}
+
+/* ------------------------------------------------------------------ */
+/* Result history (before / after)                                      */
+/* ------------------------------------------------------------------ */
+function runningLabel() {
+  if (!Bridge.native) return 'no bridge';
+  return State.meta.boot_profile || 'unknown';
+}
+function loadHistory() {
+  try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; } catch (_) { return []; }
+}
+function saveResult(test, metrics) {
+  const h = loadHistory();
+  h.push({ test, running: runningLabel(), selected: State.meta.profile || '', at: Date.now(), metrics });
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(h.slice(-60))); } catch (_) { /* storage full or blocked */ }
+  renderCompare();
+}
+function renderCompare() {
+  const h = loadHistory();
+  const latest = {};
+  for (const r of h) {
+    latest[r.running] = latest[r.running] || {};
+    latest[r.running][r.test] = r.metrics;
+  }
+  const rows = Object.entries(latest);
+  if (!rows.length) {
+    $('compare').replaceChildren(el('tr', {}, el('td', { class: 'muted', text: 'No results yet.' })));
+    return;
+  }
+  const head = el('tr', {}, ...['SF timing', 'Hz', 'Jitter ms', 'Smooth %', 'Touch→frame ms', 'Touch Hz', 'Scroll smooth %'].map((t) => el('th', { text: t })));
+  const body = rows.map(([run, t]) => el('tr', {},
+    el('td', { text: PROFILE_COPY[run] ? PROFILE_COPY[run].name : run }),
+    el('td', { text: t.frame ? fmt(t.frame.hz, 0) : '–' }),
+    el('td', { text: t.frame ? fmt(t.frame.jitter, 2) : '–' }),
+    el('td', { text: t.frame ? fmt(t.frame.smooth, 1) : '–' }),
+    el('td', { text: t.touch ? fmt(t.touch.toFrame, 1) : '–' }),
+    el('td', { text: t.touchrate ? fmt(t.touchrate.hz, 0) : '–' }),
+    el('td', { text: t.scroll ? fmt(t.scroll.smooth, 1) : '–' })));
+  $('compare').replaceChildren(head, ...body);
+}
+
+/* ------------------------------------------------------------------ */
+/* Test 1: frame pacing                                                 */
+/* ------------------------------------------------------------------ */
+const FrameTest = {
+  running: false,
+  async run() {
+    if (this.running) return;
+    this.running = true;
+    $('frame-btn').disabled = true;
+    const ball = $('ball');
+    const stage = $('frame-stage');
+    const canvas = $('frame-graph');
+    const intervals = [];
+    const DURATION = 5000;
+    let last = null; let start = null;
+    await new Promise((resolve) => {
+      const tick = (ts) => {
+        if (start === null) start = ts;
+        if (last !== null) intervals.push(ts - last);
+        last = ts;
+        const span = stage.clientWidth - ball.clientWidth;
+        const phase = ((ts - start) / 1200) % 2;
+        ball.style.transform = `translateX(${(phase < 1 ? phase : 2 - phase) * span}px)`;
+        drawGraph(canvas, intervals);
+        if (ts - start < DURATION) requestAnimationFrame(tick);
+        else resolve();
+      };
+      requestAnimationFrame(tick);
+    });
+    const st = frameStats(intervals.slice(3)); // skip warm-up frames
+    metricTiles('frame-metrics', [
+      ['refresh (median)', `${fmt(st.hz, 0)} Hz`], ['average fps', fmt(st.fps, 1)],
+      ['frame time', `${fmt(st.median, 2)} ms`], ['jitter (σ)', `${fmt(st.jitter, 2)} ms`],
+      ['p99 frame', `${fmt(st.p99, 1)} ms`], ['worst frame', `${fmt(st.max, 1)} ms`],
+      ['dropped', String(st.dropped)], ['smoothness', `${fmt(st.smooth, 1)} %`],
+    ]);
+    saveResult('frame', st);
+    this.running = false;
+    $('frame-btn').disabled = false;
+  },
+};
+
+function drawGraph(canvas, intervals) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth; const h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const css = getComputedStyle(document.documentElement);
+  const maxMs = 40;
+  const y = (v) => h - 6 - (Math.min(v, maxMs) / maxMs) * (h - 12);
+  const ref = (v, color) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(0, y(v)); ctx.lineTo(w, y(v)); ctx.stroke(); ctx.setLineDash([]);
+  };
+  ref(1000 / 120, css.getPropertyValue('--g120').trim());
+  ref(1000 / 60, css.getPropertyValue('--g60').trim());
+  const n = Math.min(intervals.length, Math.floor(w / 2));
+  const data = intervals.slice(-n);
+  ctx.strokeStyle = css.getPropertyValue('--accent').trim();
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  data.forEach((v, i) => {
+    const x = (i / Math.max(1, n - 1)) * w;
+    if (i === 0) ctx.moveTo(x, y(v)); else ctx.lineTo(x, y(v));
+  });
+  ctx.stroke();
+}
+
+/* ------------------------------------------------------------------ */
+/* Test 2: touch latency and touch report rate                          */
+/* ------------------------------------------------------------------ */
+/* event.timeStamp on Android Chromium/WebView is the MotionEvent time from the
+ * kernel input event, on the performance.now() clock. Touch-controller time
+ * before the kernel event and scan-out after the compositor are not visible
+ * to a web page; a high-speed camera is needed for full touch-to-photon. */
+const TouchTest = {
+  TAPS: 15,
+  taps: [],
+  drag: null,
+  init() {
+    const pad = $('touch-pad');
+    pad.addEventListener('pointerdown', (e) => this.down(e));
+    pad.addEventListener('pointermove', (e) => this.move(e));
+    pad.addEventListener('pointerup', () => this.up());
+    pad.addEventListener('pointercancel', () => this.up());
+    $('touch-reset').addEventListener('click', () => this.reset());
+  },
+  eventTime(e) {
+    const now = performance.now();
+    const t = e.timeStamp;
+    // Older WebViews used epoch ms; fall back to handler time if not comparable.
+    if (!(t > 0) || t > now + 5 || now - t > 1000) return { t: now, approx: true };
+    return { t, approx: false };
+  },
+  down(e) {
+    e.preventDefault();
+    const pad = $('touch-pad');
+    try { pad.setPointerCapture(e.pointerId); } catch (_) { /* not supported */ }
+    const { t, approx } = this.eventTime(e);
+    const handler = performance.now() - t;
+    this.drag = { first: t, last: t, count: 1, moved: 0 };
+    requestAnimationFrame(() => {
+      const toFrame = performance.now() - t;
+      pad.classList.toggle('hit');
+      requestAnimationFrame(() => {
+        const toNext = performance.now() - t;
+        if (this.taps.length < this.TAPS) {
+          this.taps.push({ handler, toFrame, toNext, approx });
+          this.render();
+        }
+      });
+    });
+  },
+  move(e) {
+    if (!this.drag) return;
+    const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+    const list = evs.length ? evs : [e];
+    for (const ev of list) {
+      const { t } = this.eventTime(ev);
+      if (t > this.drag.last) { this.drag.last = t; this.drag.count += 1; this.drag.moved += 1; }
+    }
+  },
+  up() {
+    const d = this.drag;
+    this.drag = null;
+    if (d && d.moved >= 20 && d.last > d.first) {
+      const hz = ((d.count - 1) / (d.last - d.first)) * 1000;
+      this.rate = { hz, samples: d.count };
+      saveResult('touchrate', this.rate);
+      this.render();
+    }
+  },
+  reset() {
+    this.taps = []; this.rate = null;
+    $('touch-pad').classList.remove('hit');
+    this.render();
+  },
+  render() {
+    const n = this.taps.length;
+    $('touch-pad-label').textContent = n < this.TAPS ? `Tap here (${n}/${this.TAPS}) or drag` : 'Done: Reset to repeat';
+    const med = (k) => quantile(this.taps.map((x) => x[k]).sort((a, b) => a - b), 0.5);
+    const items = [];
+    if (n) {
+      items.push(['touch → handler', `${fmt(med('handler'), 1)} ms`]);
+      items.push(['touch → next frame', `${fmt(med('toFrame'), 1)} ms`]);
+      items.push(['touch → frame after paint', `${fmt(med('toNext'), 1)} ms`]);
+      const tf = this.taps.map((x) => x.toFrame);
+      items.push(['range (next frame)', `${fmt(Math.min(...tf), 1)}–${fmt(Math.max(...tf), 1)}`]);
+      items.push(['taps', `${n}/${this.TAPS}${this.taps.some((x) => x.approx) ? ' ≈' : ''}`]);
+    }
+    if (this.rate) items.push(['touch report rate', `${fmt(this.rate.hz, 0)} Hz`]);
+    metricTiles('touch-metrics', items);
+    if (n === this.TAPS && !this.saved) {
+      this.saved = true;
+      saveResult('touch', { handler: med('handler'), toFrame: med('toFrame'), toNext: med('toNext') });
+    }
+    if (n === 0) this.saved = false;
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* Test 3: scroll smoothness                                            */
+/* ------------------------------------------------------------------ */
+const ScrollTest = {
+  auto: false,
+  manual: null,
+  init() {
+    const sc = $('scroller');
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < 400; i++) {
+      const hue = (i * 37) % 360;
+      frag.append(el('div', { class: 'srow' },
+        el('i', { style: `background: linear-gradient(135deg, hsl(${hue} 70% 55%), hsl(${(hue + 60) % 360} 70% 45%))` }),
+        el('span', { text: `Row ${i + 1} · ${['Messages', 'Photos', 'Settings', 'Music', 'Maps'][i % 5]}` })));
+    }
+    sc.append(frag);
+    sc.addEventListener('scroll', () => this.onUserScroll(), { passive: true });
+    $('scroll-btn').addEventListener('click', () => this.runAuto());
+  },
+  async runAuto() {
+    if (this.auto) return;
+    this.auto = true;
+    $('scroll-btn').disabled = true;
+    const sc = $('scroller');
+    sc.scrollTop = 0;
+    const intervals = [];
+    const SPEED = 1.6; // px per ms, about a medium fling
+    let dir = 1; let last = null; let start = null;
+    await new Promise((resolve) => {
+      const tick = (ts) => {
+        if (start === null) start = ts;
+        if (last !== null) {
+          const dt = ts - last;
+          intervals.push(dt);
+          sc.scrollTop += dir * SPEED * dt;
+          if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 1) dir = -1;
+          if (sc.scrollTop <= 0) dir = 1;
+        }
+        last = ts;
+        if (ts - start < 4000) requestAnimationFrame(tick); else resolve();
+      };
+      requestAnimationFrame(tick);
+    });
+    this.report(intervals.slice(3), 'auto-scroll');
+    this.auto = false;
+    $('scroll-btn').disabled = false;
+  },
+  onUserScroll() {
+    if (this.auto) return;
+    const now = performance.now();
+    if (!this.manual) {
+      this.manual = { intervals: [], last: null, lastScroll: now };
+      const tick = (ts) => {
+        const m = this.manual;
+        if (!m) return;
+        if (m.last !== null) m.intervals.push(ts - m.last);
+        m.last = ts;
+        if (performance.now() - m.lastScroll < 150) requestAnimationFrame(tick);
+        else {
+          this.manual = null;
+          if (m.intervals.length >= 30) this.report(m.intervals.slice(1), 'manual fling');
+        }
+      };
+      requestAnimationFrame(tick);
+    }
+    this.manual.lastScroll = now;
+  },
+  report(intervals, mode) {
+    const st = frameStats(intervals);
+    metricTiles('scroll-metrics', [
+      ['mode', mode], ['refresh (median)', `${fmt(st.hz, 0)} Hz`],
+      ['jitter (σ)', `${fmt(st.jitter, 2)} ms`], ['worst frame', `${fmt(st.max, 1)} ms`],
+      ['dropped', String(st.dropped)], ['smoothness', `${fmt(st.smooth, 1)} %`],
+    ]);
+    saveResult('scroll', st);
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* Wiring                                                               */
+/* ------------------------------------------------------------------ */
+function initTabs() {
+  document.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.seg-btn').forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
+      for (const t of ['frame', 'touch', 'scroll']) $(`tab-${t}`).hidden = t !== btn.dataset.tab;
+    });
+  });
+}
+
+function init() {
+  initTabs();
+  TouchTest.init();
+  TouchTest.render();
+  ScrollTest.init();
+  $('frame-btn').addEventListener('click', () => FrameTest.run());
+  $('audit-btn').addEventListener('click', () => loadStatus());
+  $('reboot-btn').addEventListener('click', () => reboot());
+  $('history-clear').addEventListener('click', () => {
+    localStorage.removeItem(HISTORY_KEY);
+    renderCompare();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && Bridge.native) loadStatus();
+  });
+  loadStatus();
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+else init();

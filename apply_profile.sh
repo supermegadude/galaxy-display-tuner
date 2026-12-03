@@ -1,0 +1,51 @@
+#!/system/bin/sh
+# Galaxy Display Tuner: switch profile now. Used by the WebUI and action.sh.
+# Usage: apply_profile.sh <efficiency|balanced|fast|ultra|stock>
+#
+# Saves the choice (kept across reboots and module updates). Then:
+#   - refresh-rate floor   -> applied immediately
+#   - SurfaceFlinger props -> set immediately, but SurfaceFlinger reads them
+#                             only at start, so they take effect after a reboot
+# Output: one "key|value" per line for the WebUI.
+
+MODDIR=${0%/*}
+SCRIPT_TAG=apply
+# shellcheck source=common.sh
+. "$MODDIR/common.sh"
+
+new=$1
+if ! valid_profile "$new"; then
+  echo "error|unknown profile '$new' (expected: $PROFILES)"
+  exit 2
+fi
+
+mkdir -p "$STATE_DIR"
+old=$(current_profile)
+conf_set PROFILE "$new"
+
+# post-fs-data snapshots firmware values each boot. If it has not run yet
+# (no reboot since install) nothing of ours is set, so snapshot now.
+[ -f "$STOCK" ] || snapshot_stock
+restore_stock_props
+
+if apply_sf_props "$new"; then
+  echo "sf|applied"
+else
+  echo "sf|standby|$(cat "$SKIP_REASON" 2>/dev/null)"
+fi
+
+if boot_completed; then
+  apply_refresh "$new"
+  echo "refresh|$(settings get system min_refresh_rate)"
+fi
+
+boot=$(cat "$BOOT_PROFILE" 2>/dev/null)
+if [ -z "$boot" ] || [ "$(sf_signature "$new")" != "$(sf_signature "$boot")" ]; then
+  echo "reboot|1"
+else
+  echo "reboot|0"
+fi
+
+log "Profile $old -> $new (live switch)."
+refresh_status
+echo "ok|$new"

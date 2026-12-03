@@ -1,0 +1,53 @@
+name: Lint and build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: ShellCheck (all scripts, POSIX sh)
+        run: |
+          command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
+          shellcheck --version
+          shellcheck -S style -s sh ./*.sh META-INF/com/google/android/update-binary
+
+      - name: WebUI has no network references
+        run: |
+          if grep -nE 'https?://' webroot/*; then
+            echo "webroot must stay offline (no CDN or remote URLs)" >&2
+            exit 1
+          fi
+
+      - name: Build flashable zip
+        run: ./build.sh
+
+      - name: Check zip layout
+        run: |
+          zip=$(ls dist/*.zip)
+          unzip -l "$zip"
+          for f in module.prop customize.sh post-fs-data.sh service.sh \
+                   META-INF/com/google/android/update-binary \
+                   META-INF/com/google/android/updater-script \
+                   webroot/index.html webroot/style.css webroot/app.js; do
+            unzip -l "$zip" "$f" >/dev/null || { echo "missing in zip: $f" >&2; exit 1; }
+          done
+          sha256sum "$zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: galaxy_display_tuner
+          path: dist/*.zip
+          if-no-files-found: error
