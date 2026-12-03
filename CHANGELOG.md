@@ -1,5 +1,28 @@
 # Changelog
 
+## v7.3.0
+
+**Screen wake and lock screen**
+* **Wake boost (Fast, Ultra):**
+  * `ro.surface_flinger.set_display_power_timer_ms` is set to 1000 with `resetprop` before SurfaceFlinger starts.
+  * SurfaceFlinger then holds the panel's top refresh rate while the display powers on and for 1 s after (`powerOnImminent`, AOSP `android-17.0.0_r2`), so the wake animation, lock screen and unlock open at full speed.
+  * Guards:
+    * a non-zero firmware value is left as is
+    * without `resetprop` the boost is skipped with an audit warning, and the rest of the profile still applies
+    * switching away restores the firmware value at once; SurfaceFlinger picks it up at the next reboot
+* **AOD trade-off:** the same signal covers Always On Display, so Fast and Ultra may use a little more AOD power. Efficiency and Balanced keep the firmware's wake behaviour and AOD power.
+* **SystemUI (Balanced, Fast, Ultra):** if the firmware has put SystemUI in a throttled app-standby bucket (frequent, rare or restricted), it is set back to active at boot and on every profile switch. No Doze allowlisting, because Doze ends when the screen turns on. No CPU, GPU or sysfs writes.
+* **Audit:** new group "Screen wake & lock screen":
+  * the wake boost prop, and the display power timer SurfaceFlinger is running
+  * the touch boost timer
+  * SystemUI process priority, app-standby bucket and Doze exemption
+  * the Always On Display setting
+* **WebUI:**
+  * new **Wake** test: arm it, lock for 5 s or more, then wake and unlock. It reports time to first frame and to the top rate, early and settled frame rate, dropped frames, and screen-off time.
+  * the before/after table has a "Wake→top Hz ms" column
+  * each profile card says how it handles wake and AOD
+* **Verification:** tested in the device simulator, including the S23 Ultra configuration, and in the WebUI. Not yet run on physical hardware.
+
 ## v7.2.1
 
 * The installer now shows a use-at-your-own-risk disclaimer. The same disclaimer is at the top of the README and the release notes.

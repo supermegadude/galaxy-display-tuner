@@ -3,7 +3,7 @@
 # 1. Watches for a SurfaceFlinger crash loop until boot completes and self-heals.
 # 2. Clears the bootloop counter once boot completes.
 # 3. Re-detects the panel's refresh rates (cached for the next post-fs-data).
-# 4. Applies the profile's live part (refresh-rate floor).
+# 4. Applies the profile's live part (refresh-rate floor, SystemUI bucket repair).
 # 5. Logs what SurfaceFlinger actually applied and shows status in the root manager.
 
 MODDIR=${0%/*}
@@ -43,6 +43,7 @@ else
 fi
 
 apply_refresh "$(current_profile)"
+sysui_guard "$(current_profile)"
 
 # Record what SurfaceFlinger is really using (VsyncConfiguration is dumped by
 # the scheduler section, Scheduler.cpp), for before/after comparison.

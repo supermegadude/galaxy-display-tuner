@@ -3,9 +3,10 @@
 # Usage: apply_profile.sh <efficiency|balanced|fast|ultra|stock>
 #
 # Saves the choice (kept across reboots and module updates). Then:
-#   - refresh-rate floor   -> applied immediately
-#   - SurfaceFlinger props -> set immediately, but SurfaceFlinger reads them
-#                             only at start, so they take effect after a reboot
+#   - refresh-rate floor, SystemUI bucket repair -> applied immediately
+#   - SurfaceFlinger props and wake boost -> set immediately, but SurfaceFlinger
+#                             reads them only at start, so they take effect
+#                             after a reboot
 # Output: one "key|value" per line for the WebUI.
 
 MODDIR=${0%/*}
@@ -43,6 +44,7 @@ fi
 
 if boot_completed; then
   apply_refresh "$new"
+  sysui_guard "$new"
   echo "refresh|$(settings get system min_refresh_rate)"
 fi
 

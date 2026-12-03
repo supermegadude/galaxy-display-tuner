@@ -5,7 +5,7 @@
 #
 # Output, one record per line, fields separated by "|":
 #   meta|key|value
-#   prof|name|lateSf|lateApp|earlySf|earlyApp|glSf|glApp|minHz|threshold|requiredHz|fits
+#   prof|name|lateSf|lateApp|earlySf|earlyApp|glSf|glApp|minHz|threshold|requiredHz|fits|wakeMs
 #   check|id|group|label|expected|actual|state|note
 #       state: pass | fail | pending | warn | info
 #   log|line
@@ -56,7 +56,7 @@ for p in $PROFILES; do
   durs=$(profile_durations "$p") || durs="- - - - - -"
   fits=0; profile_fits "$p" && fits=1
   # shellcheck disable=SC2086  # split the six values into fields
-  echo "prof|$p|$(echo $durs | tr ' ' '|')|$(profile_min_hz "$p")|$(profile_threshold "$p")|$(profile_required_hz "$p")|$fits"
+  echo "prof|$p|$(echo $durs | tr ' ' '|')|$(profile_min_hz "$p")|$(profile_threshold "$p")|$(profile_required_hz "$p")|$fits|$(profile_wake_ms "$p")"
 done
 
 # --- Device and panel (detected, informational) ---------------------------
@@ -170,6 +170,75 @@ if [ -n "$durs" ]; then
 fi
 run_check run_sf "SurfaceFlinger: late SF duration" "$run_sf" "$exp_sf"
 run_check run_app "SurfaceFlinger: late app duration" "$run_app" "$exp_app"
+
+# --- Screen wake and lock screen -----------------------------------------
+# Wake boost: the display power timer SurfaceFlinger read at start.
+wake_note=$(cat "$WAKE_NOTE" 2>/dev/null)
+wake_ms=""
+[ -z "$skip" ] && wake_ms=$(profile_wake_ms "$profile")
+wake_fw=$(stock_value "$WAKE_TIMER_KEY")
+wake_now=$(getprop "$WAKE_TIMER_KEY")
+if [ -n "$wake_ms" ] && [ -n "$wake_note" ]; then
+  case "$wake_note" in
+    firmware*) row wake_prop wake "Wake boost (display power timer)" "$wake_ms ms or firmware" "${wake_now:-unset} ms" pass "$wake_note" ;;
+    *) row wake_prop wake "Wake boost (display power timer)" "$wake_ms ms" "${wake_now:-unset}" warn "$wake_note" ;;
+  esac
+elif [ -n "$wake_ms" ]; then
+  if [ "$wake_now" = "$wake_ms" ]; then
+    row wake_prop wake "Wake boost (display power timer)" "$wake_ms ms" "$wake_now ms" pass "Top refresh rate during screen-on and for $wake_ms ms after"
+  else
+    row wake_prop wake "Wake boost (display power timer)" "$wake_ms ms" "${wake_now:-unset}" fail "Not set. Switch profile again or reboot."
+  fi
+elif [ "$wake_now" = "$wake_fw" ]; then
+  row wake_prop wake "Wake boost (display power timer)" "${wake_fw:-unset} (firmware)" "${wake_now:-unset}" pass "This profile keeps the firmware wake ramp (AOD power unchanged)"
+else
+  row wake_prop wake "Wake boost (display power timer)" "${wake_fw:-unset} (firmware)" "${wake_now:-unset}" fail "Not the firmware value"
+fi
+
+# What SurfaceFlinger runs: Scheduler::dump prints displayPowerTimer per display.
+wl=$(dumpsys SurfaceFlinger --scheduler 2>/dev/null | grep -m 1 'displayPowerTimer')
+if [ -z "$wl" ]; then
+  row wake_run wake "SurfaceFlinger: wake boost running" "${wake_ms:-firmware}" "unavailable" info "No displayPowerTimer line in dumpsys SurfaceFlinger --scheduler"
+else
+  run_ms=$(printf '%s' "$wl" | sed -n 's/.*displayPowerTimer[^0-9]*\([0-9][0-9]*\).*/\1/p')
+  exp_run=$wake_ms
+  [ -z "$exp_run" ] || [ -n "$wake_note" ] && exp_run=${wake_fw:-}
+  [ "$exp_run" = 0 ] && exp_run=""
+  if [ "${run_ms:-}" = "${exp_run:-}" ]; then
+    row wake_run wake "SurfaceFlinger: wake boost running" "${exp_run:-off}${exp_run:+ ms}" "${run_ms:-off}${run_ms:+ ms}" pass ""
+  elif [ "$reboot_needed" = 1 ]; then
+    row wake_run wake "SurfaceFlinger: wake boost running" "${exp_run:-off}${exp_run:+ ms}" "${run_ms:-off}${run_ms:+ ms}" pending "SurfaceFlinger reads this only at start: reboot to apply"
+  else
+    row wake_run wake "SurfaceFlinger: wake boost running" "${exp_run:-off}${exp_run:+ ms}" "${run_ms:-off}${run_ms:+ ms}" fail "Prop is set but SurfaceFlinger runs another value"
+  fi
+fi
+
+touch_ms=$(getprop "$TOUCH_TIMER_KEY")
+row touch_timer wake "Touch boost timer (firmware)" "-" "${touch_ms:-AOSP default}${touch_ms:+ ms}" info "Holds the top rate while you type a PIN or swipe. Read only."
+
+oom=$(sysui_oom_adj)
+if [ -z "$oom" ]; then
+  row sysui_prio wake "SystemUI process priority" "persistent" "unavailable" info "SystemUI process not found"
+elif [ "$oom" -le -700 ]; then
+  row sysui_prio wake "SystemUI process priority" "persistent (oom_score_adj <= -700)" "$oom" pass "Never killed or frozen in the background"
+else
+  row sysui_prio wake "SystemUI process priority" "persistent (oom_score_adj <= -700)" "$oom" warn "SystemUI is not running as a persistent process"
+fi
+
+bk=$(sysui_bucket)
+case "$bk" in
+  '') row sysui_bucket wake "SystemUI app-standby bucket" "exempted or active" "unavailable" info "" ;;
+  5|10) row sysui_bucket wake "SystemUI app-standby bucket" "exempted or active" "$bk" pass "5 = exempted, 10 = active" ;;
+  20) row sysui_bucket wake "SystemUI app-standby bucket" "exempted or active" "$bk" info "Working set: not throttled enough to delay wake" ;;
+  *) row sysui_bucket wake "SystemUI app-standby bucket" "exempted or active" "$bk" warn "Throttled bucket. Balanced, Fast and Ultra set it back to active after boot." ;;
+esac
+
+if dumpsys deviceidle whitelist 2>/dev/null | grep -q "$SYSUI"; then dz="exempt"; else dz="not exempt"; fi
+row sysui_doze wake "SystemUI Doze exemption" "-" "$dz" info "Doze ends as soon as the screen turns on, so it does not delay the lock screen"
+
+aod=$(settings get system aod_mode 2>/dev/null)
+dao=$(settings get secure doze_always_on 2>/dev/null)
+row aod wake "Always On Display setting (read only)" "-" "aod_mode=${aod:-null}, doze_always_on=${dao:-null}" info "Fast and Ultra's wake boost also covers AOD; watch AOD battery if you use it"
 
 # --- Refresh rate ---------------------------------------------------------
 min_now=$(settings get system min_refresh_rate 2>/dev/null)

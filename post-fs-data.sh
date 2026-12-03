@@ -10,7 +10,7 @@ SCRIPT_TAG=post-fs-data
 
 mkdir -p "$STATE_DIR"
 rotate_log
-rm -f "$APPLIED" "$SKIP_REASON" "$BOOT_PROFILE"
+rm -f "$APPLIED" "$SKIP_REASON" "$BOOT_PROFILE" "$WAKE_NOTE"
 
 # Bootloop guard: service.sh resets this after sys.boot_completed.
 # Two boots in a row that never completed -> stand down on the third.

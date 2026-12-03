@@ -15,6 +15,9 @@ BOOT_PROFILE="$STATE_DIR/boot_profile"        # profile SurfaceFlinger started w
 SKIP_REASON="$STATE_DIR/skip_reason"          # why SF timing was left stock (safety)
 REFRESH_ORIG="$STATE_DIR/min_refresh_rate.orig"
 PANEL="$STATE_DIR/panel.conf"                 # detected display modes (see detect_panel)
+WAKE_NOTE="$STATE_DIR/wake_note"              # why the wake boost was not applied this boot
+PROC=/proc
+SYSUI=com.android.systemui
 
 LEGACY_ID=adrenodisplay                        # the 2023 DisplayOverclocking module
 
@@ -93,9 +96,22 @@ profile_fits() {
   [ "${_pk:-60}" -ge "$_req" ]
 }
 
+# Wake boost: ro.surface_flinger.set_display_power_timer_ms (ms). While the
+# display is not fully on (off, AOD/doze) and for this long after it turns on,
+# SurfaceFlinger ranks the panel's top refresh rate first
+# (Scheduler::makeGlobalSignals -> powerOnImminent, android-17.0.0_r2).
+# So the wake animation, lock screen and unlock run at the top rate at once.
+# Because it also covers AOD/doze, it may raise AOD power on some panels:
+# only the latency profiles use it. Empty = firmware behaviour.
+profile_wake_ms() {
+  case "$1" in
+    fast|ultra) echo 1000 ;;
+  esac
+}
+
 # What SurfaceFlinger must restart to pick up. Equal signatures = no reboot needed.
 sf_signature() {
-  echo "$(profile_durations "$1")|$(profile_threshold "$1")"
+  echo "$(profile_durations "$1")|$(profile_threshold "$1")|$(profile_wake_ms "$1")"
 }
 
 valid_profile() {
@@ -118,6 +134,11 @@ FATAL_RO_KEYS="ro.surface_flinger.vsync_event_phase_offset_ns ro.surface_flinger
 FATAL_DEBUG_KEYS="debug.sf.early_phase_offset_ns debug.sf.early_gl_phase_offset_ns debug.sf.early_app_phase_offset_ns debug.sf.early_gl_app_phase_offset_ns debug.sf.high_fps_late_app_phase_offset_ns debug.sf.high_fps_late_sf_phase_offset_ns debug.sf.high_fps_early_phase_offset_ns debug.sf.high_fps_early_gl_phase_offset_ns debug.sf.high_fps_early_app_phase_offset_ns debug.sf.high_fps_early_gl_app_phase_offset_ns"
 
 MANAGED_KEYS="$DURATIONS_FLAG $THRESHOLD_KEY $DURATION_KEYS $FATAL_DEBUG_KEYS"
+
+# Read-only SurfaceFlinger timers (SurfaceFlingerProperties.sysprop). Only
+# resetprop can change ro.* props, and only before SurfaceFlinger starts.
+WAKE_TIMER_KEY=ro.surface_flinger.set_display_power_timer_ms
+TOUCH_TIMER_KEY=ro.surface_flinger.set_touch_timer_ms
 
 SCRIPT_TAG=${SCRIPT_TAG:-module}
 
@@ -235,6 +256,52 @@ panel_desc() {
   fi
 }
 
+# resetprop ships with every supported root manager, at different paths.
+resetprop_bin() {
+  if command -v resetprop >/dev/null 2>&1; then command -v resetprop; return 0; fi
+  for _r in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop; do
+    [ -x "$_r" ] && { echo "$_r"; return 0; }
+  done
+  return 1
+}
+
+# SystemUI health, read only. Prints nothing when it cannot be read.
+sysui_oom_adj() {
+  _sp=$(pidof "$SYSUI" 2>/dev/null)
+  _sp=${_sp%% *}
+  [ -n "$_sp" ] && [ -r "$PROC/$_sp/oom_score_adj" ] && cat "$PROC/$_sp/oom_score_adj"
+}
+
+# App standby bucket as a number (5 exempted, 10 active, 20 working set,
+# 30 frequent, 40 rare, 45 restricted).
+sysui_bucket() {
+  _sb=$(am get-standby-bucket "$SYSUI" 2>/dev/null | tr -d '\r' | tail -n 1)
+  case "$_sb" in
+    *EXEMPTED*) echo 5 ;; *ACTIVE*) echo 10 ;; *WORKING_SET*) echo 20 ;;
+    *FREQUENT*) echo 30 ;; *RARE*) echo 40 ;; *RESTRICTED*) echo 45 ;;
+    *[!0-9]*|'') ;;
+    *) echo "$_sb" ;;
+  esac
+}
+
+# Latency profiles: if firmware has demoted SystemUI to a throttled standby
+# bucket (frequent, rare, restricted), put it back to active. SystemUI is
+# persistent and normally active or exempted, so this is a repair, not a
+# boost, and it is not undone. Doze needs nothing: it ends when the screen
+# turns on, before the lock screen draws.
+sysui_guard() {
+  case "$1" in balanced|fast|ultra) ;; *) return 0 ;; esac
+  _b=$(sysui_bucket)
+  [ -n "$_b" ] || return 0
+  if [ "$_b" -ge 30 ]; then
+    if am set-standby-bucket "$SYSUI" active >/dev/null 2>&1; then
+      log "SystemUI standby bucket was $_b; set to active."
+    else
+      log "SystemUI standby bucket is $_b and could not be changed."
+    fi
+  fi
+}
+
 # Human-readable SoC name from the model number the device reports.
 # Unknown models fall back to vendor family + raw model.
 soc_label() {
@@ -281,6 +348,7 @@ snapshot_stock() {
   for _k in $DURATION_KEYS; do
     echo "$_k.experimental=$(getprop "$_k.experimental")" >> "$STOCK"
   done
+  echo "$WAKE_TIMER_KEY=$(getprop "$WAKE_TIMER_KEY")" >> "$STOCK"
 }
 
 stock_value() {
@@ -296,10 +364,53 @@ restore_stock_props() {
   while IFS='=' read -r _k _val; do
     [ -z "$_k" ] && continue
     [ "$_k" = "$DURATIONS_FLAG" ] && continue
+    case "$_k" in ro.*) continue ;; esac   # setprop cannot write ro.*; see below
     _cur=$(getprop "$_k")
     [ "$_cur" = "$_val" ] && continue
     setprop "$_k" "${_val:-$(neutral_value "$_k")}"
   done < "$STOCK"
+  restore_wake
+}
+
+# Put the wake timer back to its firmware value (or remove it if firmware had
+# none). ro.* props reset on every reboot anyway; this covers live switches.
+restore_wake() {
+  _orig=$(stock_value "$WAKE_TIMER_KEY")
+  _cur=$(getprop "$WAKE_TIMER_KEY")
+  [ "$_cur" = "$_orig" ] && return 0
+  _rp=$(resetprop_bin) || return 0
+  if [ -z "$_orig" ]; then
+    "$_rp" -d "$WAKE_TIMER_KEY" >/dev/null 2>&1
+  else
+    "$_rp" "$WAKE_TIMER_KEY" "$_orig" >/dev/null 2>&1
+  fi
+}
+
+# Set the profile's wake timer. Never fails the profile: a missing resetprop
+# or a firmware value already in place is recorded in $WAKE_NOTE instead.
+apply_wake() {
+  rm -f "$WAKE_NOTE"
+  _ms=$(profile_wake_ms "$1")
+  [ -n "$_ms" ] || return 0
+  _fw=$(stock_value "$WAKE_TIMER_KEY")
+  case "$_fw" in
+    ''|0) ;;
+    *) echo "firmware already sets $WAKE_TIMER_KEY=$_fw; left as is" > "$WAKE_NOTE"
+       log "Wake boost: $(cat "$WAKE_NOTE")."
+       return 0 ;;
+  esac
+  if ! _rp=$(resetprop_bin); then
+    echo "resetprop not found; wake boost skipped" > "$WAKE_NOTE"
+    log "Wake boost: $(cat "$WAKE_NOTE")."
+    return 0
+  fi
+  "$_rp" "$WAKE_TIMER_KEY" "$_ms" >/dev/null 2>&1
+  if [ "$(getprop "$WAKE_TIMER_KEY")" = "$_ms" ]; then
+    log "Wake boost: $WAKE_TIMER_KEY=$_ms."
+  else
+    echo "resetprop could not set $WAKE_TIMER_KEY" > "$WAKE_NOTE"
+    log "Wake boost: $(cat "$WAKE_NOTE")."
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -308,7 +419,7 @@ restore_stock_props() {
 # ---------------------------------------------------------------------------
 apply_sf_props() {
   _p=$1
-  rm -f "$APPLIED" "$SKIP_REASON"
+  rm -f "$APPLIED" "$SKIP_REASON" "$WAKE_NOTE"
 
   _thr=$(profile_threshold "$_p")
   [ -n "$_thr" ] && setprop "$THRESHOLD_KEY" "$_thr"
@@ -372,6 +483,8 @@ apply_sf_props() {
     fi
     shift
   done
+
+  apply_wake "$_p"
 
   # Flag last: durations mode turns on only once everything above is consistent.
   setprop "$DURATIONS_FLAG" 1

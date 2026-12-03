@@ -75,6 +75,8 @@ else
   ui_print "! Could not read display modes. Profiles are judged as on a 60 Hz panel"
   ui_print "  until the first boot detects the real rates."
 fi
+resetprop_bin >/dev/null ||
+  ui_print "! resetprop not found: the Fast / Ultra wake boost will be skipped."
 
 # ---- Pre-flight: same checks post-fs-data repeats on every boot ----
 for k in $FATAL_RO_KEYS; do

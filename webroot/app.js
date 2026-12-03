@@ -7,11 +7,11 @@
 const MODULE_ID = 'galaxy_display_tuner';
 const PROFILE_ORDER = ['efficiency', 'balanced', 'fast', 'ultra', 'stock'];
 const PROFILE_COPY = {
-  efficiency: { name: 'Efficiency', desc: 'Firmware frame timing. Low-frame-rate content (video, 30 fps games) no longer holds the panel at its top refresh rate.' },
-  balanced: { name: 'Balanced', desc: 'AOSP/Pixel reference frame timing. A safe default.' },
-  fast: { name: 'Fast', desc: 'Shorter wake-up budget for lower touch-to-display latency. Small risk of dropped frames in heavy apps.' },
-  ultra: { name: 'Ultra', desc: 'Tightest timing, and the panel held at its top refresh rate. Most responsive and most battery use. Heavy apps and games may stutter.', experimental: true },
-  stock: { name: 'Stock', desc: 'Module off. Firmware values everywhere.' },
+  efficiency: { name: 'Efficiency', desc: 'Firmware frame timing. Low-frame-rate content (video, 30 fps games) no longer holds the panel at its top refresh rate.', wake: 'Screen wake and AOD: firmware behaviour. Best standby battery.' },
+  balanced: { name: 'Balanced', desc: 'AOSP/Pixel reference frame timing. A safe default.', wake: 'Screen wake and AOD: firmware behaviour, so AOD battery is unchanged.' },
+  fast: { name: 'Fast', desc: 'Shorter frame budget for lower touch-to-display latency. Small risk of dropped frames in heavy apps.', wake: 'Screen wake: the panel runs at its top rate while the screen turns on and for 1 s after, so the lock screen and unlock are smooth from the first frame. May use a little more power during AOD on some panels.' },
+  ultra: { name: 'Ultra', desc: 'Tightest timing, and the panel held at its top refresh rate. Most responsive and most battery use. Heavy apps and games may stutter.', wake: 'Screen wake: same boost as Fast, then the floor keeps the top rate. Highest AOD and standby cost.', experimental: true },
+  stock: { name: 'Stock', desc: 'Module off. Firmware values everywhere.', wake: 'Screen wake and AOD: untouched.' },
 };
 const HISTORY_KEY = 'gdt.history.v1';
 
@@ -123,8 +123,8 @@ function parseStatus(text) {
     switch (f[0]) {
       case 'meta': meta[f[1]] = f.slice(2).join('|'); break;
       case 'prof': {
-        const [, name, lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits] = f;
-        profiles[name] = { lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits: fits !== '0' };
+        const [, name, lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits, wakeMs] = f;
+        profiles[name] = { lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits: fits !== '0', wakeMs };
         break;
       }
       case 'check': {
@@ -142,7 +142,7 @@ function parseStatus(text) {
 function sfSignature(p) {
   const d = State.profiles[p];
   if (!d) return '';
-  return [d.lateSf, d.lateApp, d.earlySf, d.earlyApp, d.glSf, d.glApp, d.threshold].join(',');
+  return [d.lateSf, d.lateApp, d.earlySf, d.earlyApp, d.glSf, d.glApp, d.threshold, d.wakeMs].join(',');
 }
 
 async function loadStatus() {
@@ -254,6 +254,7 @@ function renderProfiles() {
     }
     if (d.threshold) tags.push(el('span', { class: 'tag', text: `content under ${Number(d.threshold) / 2} fps can leave ${d.threshold} Hz` }));
     else if (p === 'efficiency') tags.push(el('span', { class: 'tag', text: 'no high-rate modes: same as Stock here' }));
+    tags.push(el('span', { class: 'tag', text: d.wakeMs ? `wake boost ${d.wakeMs} ms` : 'firmware wake' }));
     if (copy.experimental) tags.push(el('span', { class: 'tag exp', text: 'experimental' }));
     if (m.boot_profile && sfSignature(p) === sfSignature(m.boot_profile)) {
       tags.push(el('span', { class: 'tag run', text: 'SF running this timing' }));
@@ -272,6 +273,7 @@ function renderProfiles() {
       el('span', { class: 'p-name', text: copy.name }),
       selected ? el('span', { class: 'tag active', text: 'selected' }) : null),
     el('div', { class: 'p-desc', text: copy.desc }),
+    el('div', { class: 'p-desc', text: copy.wake }),
     el('div', { class: 'p-stats' }, ...tags));
   });
   $('profiles').replaceChildren(...list);
@@ -283,7 +285,7 @@ function renderAudit() {
   const sum = Object.entries(counts).filter(([, n]) => n).map(([s, n]) => el('span', { class: `pill ${s}`, text: `${n} ${s}` }));
   $('audit-summary').replaceChildren(...sum, el('span', { class: 'muted small', text: ` checked ${new Date().toLocaleTimeString()}` }));
 
-  const groups = { device: 'Device & panel', safety: 'Safety', props: 'Live SurfaceFlinger properties', running: 'What SurfaceFlinger is running', refresh: 'Refresh rate' };
+  const groups = { device: 'Device & panel', wake: 'Screen wake & lock screen', safety: 'Safety', props: 'Live SurfaceFlinger properties', running: 'What SurfaceFlinger is running', refresh: 'Refresh rate' };
   const out = [];
   for (const [g, title] of Object.entries(groups)) {
     const rows = State.checks.filter((c) => c.group === g);
@@ -409,7 +411,7 @@ function renderCompare() {
     $('compare').replaceChildren(el('tr', {}, el('td', { class: 'muted', text: 'No results yet.' })));
     return;
   }
-  const head = el('tr', {}, ...['SF timing', 'Hz', 'Jitter ms', 'Smooth %', 'Touch→frame ms', 'Touch Hz', 'Scroll smooth %'].map((t) => el('th', { text: t })));
+  const head = el('tr', {}, ...['SF timing', 'Hz', 'Jitter ms', 'Smooth %', 'Touch→frame ms', 'Touch Hz', 'Scroll smooth %', 'Wake→top Hz ms'].map((t) => el('th', { text: t })));
   const body = rows.map(([run, t]) => el('tr', {},
     el('td', { text: PROFILE_COPY[run] ? PROFILE_COPY[run].name : run }),
     el('td', { text: t.frame ? fmt(t.frame.hz, 0) : '–' }),
@@ -417,7 +419,8 @@ function renderCompare() {
     el('td', { text: t.frame ? fmt(t.frame.smooth, 1) : '–' }),
     el('td', { text: t.touch ? fmt(t.touch.toFrame, 1) : '–' }),
     el('td', { text: t.touchrate ? fmt(t.touchrate.hz, 0) : '–' }),
-    el('td', { text: t.scroll ? fmt(t.scroll.smooth, 1) : '–' })));
+    el('td', { text: t.scroll ? fmt(t.scroll.smooth, 1) : '–' }),
+    el('td', { text: t.wake ? (Number.isFinite(t.wake.toTop) ? fmt(t.wake.toTop, 0) : 'not reached') : '–' })));
   $('compare').replaceChildren(head, ...body);
 }
 
@@ -694,13 +697,100 @@ const ScrollTest = {
 };
 
 /* ------------------------------------------------------------------ */
+/* Test 4: screen wake / unlock resume                                  */
+/* ------------------------------------------------------------------ */
+/* No app can draw on the lock screen, so this measures the end of the wake
+ * path: the moment this page becomes visible again after the screen was off
+ * and the phone was unlocked. It records how soon frames resume and how fast
+ * they reach the panel's top refresh rate. Fast and Ultra's wake boost keeps
+ * SurfaceFlinger at the top rate for 1 s after screen-on, which covers this. */
+const WakeTest = {
+  armed: false,
+  hiddenAt: null,
+  collecting: false,
+  init() {
+    $('wake-btn').addEventListener('click', () => (this.armed ? this.cancel() : this.arm()));
+    document.addEventListener('visibilitychange', () => this.onVisibility());
+  },
+  status(text) { $('wake-status').textContent = text; },
+  arm() {
+    this.armed = true; this.hiddenAt = null;
+    $('wake-btn').textContent = 'Cancel';
+    this.status('Armed. Press the power button to turn the screen off, wait at least 5 s, then wake and unlock. Results appear here.');
+  },
+  cancel() {
+    this.armed = false; this.hiddenAt = null;
+    $('wake-btn').textContent = 'Arm wake test';
+    this.status('');
+  },
+  onVisibility() {
+    if (!this.armed) return;
+    if (document.visibilityState === 'hidden') {
+      this.hiddenAt = performance.now();
+      return;
+    }
+    if (this.hiddenAt === null) return;
+    // performance.now() for both ends: event timeStamps can come from another clock.
+    const t0 = performance.now();
+    const offMs = t0 - this.hiddenAt;
+    this.armed = false;
+    this.collecting = true;
+    $('wake-btn').textContent = 'Arm wake test';
+    this.status('Measuring the first 1.5 s…');
+    const stamps = [];
+    let firstMs = NaN;
+    const tick = (ts) => {
+      // rAF's timestamp is the frame's start, which can precede the resume:
+      // time the first callback itself instead.
+      if (!stamps.length) firstMs = performance.now() - t0;
+      stamps.push(ts);
+      if (ts - t0 < 1500) requestAnimationFrame(tick);
+      else this.report(t0, stamps, offMs, firstMs);
+    };
+    requestAnimationFrame(tick);
+  },
+  report(t0, stamps, offMs, firstMs) {
+    this.collecting = false;
+    const intervals = [];
+    for (let i = 1; i < stamps.length; i++) intervals.push(stamps[i] - stamps[i - 1]);
+    const peak = panelPeak();
+    const st = frameStats(intervals);
+    const target = Number.isFinite(peak) ? 1000 / peak : st.median;
+    // Top rate reached: six intervals in a row within 20 % of one top-rate frame.
+    let toTop = NaN;
+    for (let i = 0; i + 6 <= intervals.length; i++) {
+      if (intervals.slice(i, i + 6).every((v) => v <= target * 1.2)) { toTop = stamps[i] - t0; break; }
+    }
+    const rate = (from, to) => {
+      const n = stamps.filter((s) => s - t0 >= from && s - t0 < to).length;
+      return (n / (to - from)) * 1000;
+    };
+    const res = { firstFrame: firstMs, toTop, hzEarly: rate(0, 250), hzLate: rate(500, 1500), dropped: st.dropped, offMs };
+    metricTiles('wake-metrics', [
+      ['resume → first frame', `${fmt(res.firstFrame, 1)} ms`],
+      ['to top rate', Number.isFinite(toTop) ? `${fmt(toTop, 0)} ms` : 'not reached'],
+      ['rate, first 250 ms', `${fmt(res.hzEarly, 0)} Hz`],
+      ['rate, 0.5–1.5 s', `${fmt(res.hzLate, 0)} Hz`],
+      ['dropped', String(res.dropped)],
+      ['screen off for', `${fmt(offMs / 1000, 1)} s`],
+    ]);
+    const notes = [];
+    if (offMs < 2000) notes.push('The page was hidden for under 2 s, which is probably an app switch, not a screen-off. Lock the screen for 5 s or more.');
+    if (Number.isFinite(peak) && res.hzEarly < peak * 0.8) notes.push(`Frames started below the panel's ${peak} Hz top rate. Fast and Ultra's wake boost targets this.`);
+    this.status(notes.join(' ') || 'Done. Arm again to repeat, or switch profile, reboot and compare.');
+    saveResult('wake', res);
+    if (Bridge.native) loadStatus();
+  },
+};
+
+/* ------------------------------------------------------------------ */
 /* Wiring                                                               */
 /* ------------------------------------------------------------------ */
 function initTabs() {
   document.querySelectorAll('.seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.seg-btn').forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
-      for (const t of ['frame', 'touch', 'scroll']) $(`tab-${t}`).hidden = t !== btn.dataset.tab;
+      for (const t of ['frame', 'touch', 'scroll', 'wake']) $(`tab-${t}`).hidden = t !== btn.dataset.tab;
     });
   });
 }
@@ -711,6 +801,7 @@ function init() {
   TouchTest.init();
   TouchTest.render();
   ScrollTest.init();
+  WakeTest.init();
   $('frame-btn').addEventListener('click', () => FrameTest.run());
   $('audit-btn').addEventListener('click', () => loadStatus());
   $('reboot-btn').addEventListener('click', () => reboot());
@@ -719,7 +810,8 @@ function init() {
     renderCompare();
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && Bridge.native) loadStatus();
+    // Not while the wake test measures: running status.sh would skew it.
+    if (document.visibilityState === 'visible' && Bridge.native && !WakeTest.armed && !WakeTest.collecting) loadStatus();
   });
   loadStatus();
 }

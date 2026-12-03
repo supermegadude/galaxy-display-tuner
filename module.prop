@@ -1,7 +1,7 @@
 id=galaxy_display_tuner
 name=Galaxy Display Tuner (One UI 9)
-version=v7.2.1
-versionCode=721
+version=v7.3.0
+versionCode=730
 author=LeanxModulostk & yexCm (original DisplayOverclocking), supermegadude (One UI 9 fork)
 description=SurfaceFlinger frame-pacing and touch-latency tuning for Samsung Galaxy phones on One UI 9 (Android 17). Adapts to each panel's refresh rates. Verified on Galaxy S23 Ultra. Fork of DisplayOverclocking by LeanxModulostk.
 updateJson=https://raw.githubusercontent.com/supermegadude/galaxy-display-tuner/main/update.json

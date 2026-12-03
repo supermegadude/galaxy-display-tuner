@@ -21,7 +21,7 @@
 >
 > Details are in [NOTICE](NOTICE) and [Technical findings](#technical-findings-upstream-module-vs-android-17). Thank you to the original authors.
 
-A root module that tunes SurfaceFlinger frame pacing and touch-to-display latency on **Samsung Galaxy phones and tablets running One UI 9 (Android 17)**. It reads each device's refresh rates and SoC at install and boot, and offers only the profiles that suit that panel.
+A root module that tunes SurfaceFlinger frame pacing and touch-to-display latency on **Samsung Galaxy phones and tablets running One UI 9 (Android 17)**. It reads each device's refresh rates and SoC at install and boot, and offers only the profiles that suit that panel. The latency profiles also make the screen wake and lock screen run at the panel's top refresh rate from the first frame ([details](#screen-wake--lock-screen)).
 
 > [!WARNING]
 > **Disclaimer: use at your own risk.** Rooting your phone and flashing modules already carry risk. I am not responsible for any harm to your device: bricks, boot loops, data loss, a tripped Knox flag, a voided warranty, or anything else that happens from using this module. The safety checks reduce the risk but can't remove it. Back up your data and know how to boot into safe mode (hold Volume Down during boot) before you install. This software comes with no warranty, as stated in sections 15–16 of the [GPL-3.0](LICENSE).
@@ -30,7 +30,7 @@ A root module that tunes SurfaceFlinger frame pacing and touch-to-display latenc
 
 | | |
 |---|---|
-| **Verified hardware** | **Galaxy S23 Ultra** (SM-S918U1 / SM-S918B, Snapdragon 8 Gen 2), One UI 9 / Android 17. The maintainer flashed and ran v7.1.0 on a physical device. The v7.2.0 device-detection changes were tested in the simulator, including on the S23 Ultra configuration. |
+| **Verified hardware** | **Galaxy S23 Ultra** (SM-S918U1 / SM-S918B, Snapdragon 8 Gen 2), One UI 9 / Android 17. The maintainer flashed and ran v7.1.0 on a physical device. The v7.2.0 device-detection changes and the v7.3.0 wake changes were tested in the simulator, including on the S23 Ultra configuration. |
 | **Broad compatibility** | Any Samsung Galaxy on One UI 9 (Android 17), arm64: Snapdragon, Exynos or MediaTek; fixed 60 Hz, 90 Hz, 120 Hz or variable (LTPO) panels. Capabilities are detected on the device, not assumed. |
 | **Also installs on** | Samsung devices on Android 14–16 (API 34+), with a warning. Same SurfaceFlinger logic, less tested. |
 | **Refused** | Non-Samsung devices, non-arm64 devices, and installs from recovery. |
@@ -55,17 +55,26 @@ Reports from other models are welcome in [Issues](https://github.com/supermegadu
 | Firmware SurfaceFlinger props | `getprop` on every apply | Abort-condition checks, phase-offset neutralisation, `.experimental` overrides |
 | Samsung Motion smoothness | `settings get secure refresh_rate_mode` | Shown in the audit only; never written |
 
-The module writes **no sysfs, touch-controller or vendor nodes** on any device. Everything it changes is a `debug.sf.*` runtime property or `Settings.System.min_refresh_rate`, so there are no hardware-specific writes to guard or skip.
+The module writes **no sysfs, touch-controller or vendor nodes** on any device. Everything it changes is one of these:
+
+* a `debug.sf.*` runtime property
+* `Settings.System.min_refresh_rate`
+* on Fast and Ultra, the runtime value of `ro.surface_flinger.set_display_power_timer_ms`, set with the root manager's `resetprop`
+* SystemUI's app-standby bucket, only when it is found throttled
+
+So there are no hardware-specific writes to guard or skip. Every write is checked first against what the device reports.
 
 ## Profiles
 
-| Profile | SurfaceFlinger timing (app + SF) | Needs a panel of | Refresh floor | Notes |
-|---|---|---|---|---|
-| Efficiency | firmware | any | adaptive | `frame_rate_multiple_threshold` = panel top rate (max 120). Low-fps video and games stop holding the top rate. No effect on 60 Hz-only panels. |
-| Balanced (default) | 16.6 + 10.5 = 27.1 ms | ≥ 60 Hz | adaptive | Upstream / AOSP-Pixel reference values |
-| Fast | 12.5 + 8.3 = 20.8 ms | ≥ 80 Hz | adaptive | lower touch-to-display latency |
-| Ultra (experimental) | 8.3 + 6.8 = 15.1 ms | ≥ 120 Hz | panel top rate | more dropped frames in heavy apps, more battery |
-| Stock | untouched | any | untouched | module off |
+| Profile | SurfaceFlinger timing (app + SF) | Needs a panel of | Refresh floor | Screen wake | Notes |
+|---|---|---|---|---|---|
+| Efficiency | firmware | any | adaptive | firmware (AOD power unchanged) | `frame_rate_multiple_threshold` = panel top rate (max 120). Low-fps video and games stop holding the top rate. No effect on 60 Hz-only panels. |
+| Balanced (default) | 16.6 + 10.5 = 27.1 ms | ≥ 60 Hz | adaptive | firmware (AOD power unchanged) | Upstream / AOSP-Pixel reference values |
+| Fast | 12.5 + 8.3 = 20.8 ms | ≥ 80 Hz | adaptive | top rate during screen-on + 1 s | lower touch-to-display latency; may use a little more AOD power |
+| Ultra (experimental) | 8.3 + 6.8 = 15.1 ms | ≥ 120 Hz | panel top rate | top rate during screen-on + 1 s | more dropped frames in heavy apps, more battery |
+| Stock | untouched | any | untouched | untouched | module off |
+
+Balanced, Fast and Ultra also repair SystemUI's app-standby bucket if the firmware has throttled it. See [Screen wake & lock screen](#screen-wake--lock-screen).
 
 **Why profiles need a minimum panel speed.** The durations are absolute times, but a frame lasts 8.3 ms at 120 Hz, 11.1 ms at 90 Hz and 16.7 ms at 60 Hz. A profile is offered only if, at the panel's top rate:
 
@@ -84,10 +93,46 @@ Tighter than that would starve apps of render time and add stutter rather than r
 
 **When changes apply:**
 
-* **The refresh floor** (Ultra only) applies **immediately**.
-* **SurfaceFlinger timing** applies **after a reboot.** SurfaceFlinger reads its timing props only when it starts. The WebUI shows a reboot banner, and the audit marks those rows *pending*. Android 17 has no durable way to change them at runtime.
+* **The refresh floor** (Ultra only) and the **SystemUI bucket repair** apply **immediately**.
+* **SurfaceFlinger timing and the wake boost** apply **after a reboot.** SurfaceFlinger reads its timing props and the display power timer only when it starts. The WebUI shows a reboot banner, and the audit marks those rows *pending*. Android 17 has no durable way to change them at runtime.
 
 Your choice is saved in `/data/adb/galaxy_display_tuner/config.conf` and kept across reboots and module updates.
+
+## Screen wake & lock screen
+
+Lag right after pressing the power button usually comes from the first frames of the wake animation and lock screen. They can render at a low refresh rate, or behind a SystemUI that the system has throttled. v7.3.0 addresses both, using only mechanisms that exist in AOSP `android-17.0.0_r2` and are read back on the device.
+
+**What happens on wake (Android 17).** PowerManager turns the display from OFF or DOZE (Always On Display) to ON. SystemUI draws the keyguard. SurfaceFlinger's `RefreshRateSelector` chooses the refresh rate for those frames from the layers' votes and its idle and touch timers. On a variable-rate panel coming out of AOD, the first frames can run below the top rate until those signals ramp it up.
+
+**The wake boost (Fast and Ultra).**
+
+* **The mechanism:** `ro.surface_flinger.set_display_power_timer_ms`.
+  * When the value is above 0, `Scheduler::startPowerTimer` creates a one-shot timer.
+  * `Scheduler::makeGlobalSignals` raises `powerOnImminent` while the display is not fully on, and until the timer expires after it turns on.
+  * With that signal raised, `RefreshRateSelector` ranks the panel's top rate first. The source comment says: "Keep the display at max frame rate for the duration of powering on the display".
+* **What the module sets:**
+  * Fast and Ultra set it to **1000 ms**, in `post-fs-data` before SurfaceFlinger starts, so the wake animation, lock screen and unlock open at the top rate.
+  * The prop is read-only (`SurfaceFlingerProperties.sysprop`, no `debug.sf` override), so it is set with the root manager's `resetprop`. That covers Magisk, KernelSU and APatch, at each one's known path.
+* **Guards:**
+  * If the firmware already sets a non-zero value, it is left as is.
+  * Without `resetprop`, the boost is skipped and the audit warns. The rest of the profile still applies.
+  * Switching to another profile restores the firmware value at once. SurfaceFlinger keeps the old timer until the next reboot, and the audit shows that row as *pending*.
+
+**The AOD trade-off.** `powerOnImminent` is raised whenever the display is not fully on, which includes DOZE. Whether that raises Always On Display power depends on the panel and on how Samsung's display HAL drives AOD. Many panels run AOD in a fixed low-power mode the selector doesn't control, but this hasn't been measured on hardware. For that reason Efficiency and Balanced keep the firmware's wake behaviour and AOD power. If you use AOD on Fast or Ultra, watch its battery use.
+
+**SystemUI throttling (Balanced, Fast and Ultra).**
+
+* **Process priority:** SystemUI is a persistent process (`oom_score_adj` around −800), so it is never killed or frozen in the background. The audit checks this and changes nothing.
+* **App-standby bucket:** SystemUI's uid is not exempt from app-standby buckets by default (`AppStandbyController`).
+  * If the firmware has put it in *frequent*, *rare* or *restricted*, the module sets it back to *active* at boot and on every profile switch, and logs it.
+  * Normally SystemUI is already *active* or *exempted*, so this is a repair, not a boost, and it isn't undone.
+  * Efficiency and Stock leave the bucket alone.
+
+**What it deliberately doesn't do:**
+
+* **No Doze allowlisting.** Doze ends as soon as the screen turns on, before the lock screen draws, so an allowlist entry would not speed up wake.
+* **No CPU, GPU or sysfs boosts.** Those nodes differ per SoC and kernel and can't be checked safely across every One UI 9 device.
+* **The touch timer is left alone.** `ro.surface_flinger.set_touch_timer_ms` holds the top rate while you type a PIN or swipe. It is only shown in the audit.
 
 ## Install
 
@@ -141,6 +186,7 @@ Three local files with no network access. The WebUI runs only:
 | Props | durations-mode flag, all six durations, frame-rate threshold |
 | Running | the durations SurfaceFlinger is actually using (`dumpsys SurfaceFlinger --scheduler`) |
 | Refresh | `min_refresh_rate`, `peak_refresh_rate` |
+| Screen wake & lock screen | wake boost prop and the display power timer SurfaceFlinger runs (`displayPowerTimer` in `dumpsys SurfaceFlinger --scheduler`), touch boost timer, SystemUI process priority, SystemUI app-standby bucket, SystemUI Doze exemption, Always On Display setting |
 
 Each row is *pass*, *fail*, *pending* (set; reboot needed), *warn* or *info*.
 
@@ -152,28 +198,35 @@ Each row is *pass*, *fail*, *pending* (set; reboot needed), *warn* or *info*.
   * a graph with reference lines at your panel's top rate and at 60 Hz
 * **Touch latency:** 15 taps, from the kernel touch timestamp (`event.timeStamp`) to the handler and the next two frames. Dragging measures the touch report rate.
 * **Scroll smoothness:** auto-scroll or your own fling.
+* **Wake:** arm the test, lock the phone for at least 5 s, then wake and unlock. It measures from the moment the WebUI is visible again and reports:
+  * time to the first frame
+  * time to reach the panel's top rate (six frames in a row within 20 % of a top-rate frame)
+  * the frame rate in the first 250 ms and from 0.5 to 1.5 s
+  * dropped frames, and how long the screen was off
+  * a note if the page was hidden for under 2 s, which suggests an app switch rather than a screen-off
 * **Before / after:** the latest result of each test, grouped by the timing SurfaceFlinger was running.
 
-**Limits:** a web page can't see touch-controller time before the kernel event, or panel scan-out after composition. Full touch-to-photon latency needs a high-speed camera.
+**Limits:** a web page can't see touch-controller time before the kernel event, or panel scan-out after composition. Full touch-to-photon latency needs a high-speed camera. A web page also can't draw on the lock screen, so the Wake test measures how the WebUI resumes after unlock, not the keyguard animation itself. Compare runs on one profile after a reboot with runs on another.
 
 ## Architecture
 
 ```
 install ─► customize.sh ──► checks, detect_panel → panel.conf, profile fit report, config migration
 boot ────► post-fs-data.sh ► bootloop guard, firmware snapshot,
-                             apply_sf_props(profile)   (uses cached panel.conf: before SurfaceFlinger starts)
+                             apply_sf_props(profile) + apply_wake   (cached panel.conf; before SurfaceFlinger starts)
            service.sh ─────► crash-loop watcher, detect_panel (refresh cache),
-                             apply_refresh(profile), log live durations, module-list status
+                             apply_refresh(profile), sysui_guard(profile), log live durations, module-list status
 WebUI / Action ► apply_profile.sh <profile>   detect_panel → fit check → save → restore firmware → apply
+                                              (SF props + wake timer; refresh floor + SystemUI bucket if booted)
 WebUI audit ───► status.sh                    read-only report (meta|prof|check|log lines)
 ```
 
 | File | Role |
 |---|---|
-| [`common.sh`](common.sh) | profile table, panel/SoC detection, fit rule, prop keys, safe apply/restore |
+| [`common.sh`](common.sh) | profile table, panel/SoC detection, fit rule, prop keys, wake timer and SystemUI helpers, safe apply/restore |
 | [`customize.sh`](customize.sh) | installer checks, device report, legacy cleanup, conflict scan, config migration |
 | [`post-fs-data.sh`](post-fs-data.sh) | bootloop guard, firmware snapshot, applies SF props before SurfaceFlinger starts |
-| [`service.sh`](service.sh) | crash-loop watcher, panel re-detection, refresh floor, live SF timing log |
+| [`service.sh`](service.sh) | crash-loop watcher, panel re-detection, refresh floor, SystemUI bucket repair, live SF timing log |
 | [`apply_profile.sh`](apply_profile.sh) | profile switch (WebUI, Action button, shell) |
 | [`status.sh`](status.sh) | read-only live audit |
 | [`action.sh`](action.sh) | Action button |
@@ -184,7 +237,7 @@ WebUI audit ───► status.sh                    read-only report (meta|pro
 
 ## Safety
 
-* **No partition overlays and no sysfs writes.** Runtime props and one settings value only. Everything is gone after removal and a reboot.
+* **No partition overlays and no sysfs writes.** Changes are limited to runtime props (including the one `ro.*` wake timer, set in memory by `resetprop`), one settings value, and the repair of SystemUI's standby bucket. Everything is gone after removal and a reboot, except the bucket, which Android manages itself.
 * **SurfaceFlinger abort check** before every apply. In durations mode SurfaceFlinger `LOG_ALWAYS_FATAL`s if phase offsets are also set (`validateSysprops()`, `android-17.0.0_r2`):
   * If `ro.*` offsets are set, the module stays stock ("standby").
   * If `debug.sf.*` offsets are set, they are set to `-1`, with each write read back.
@@ -218,6 +271,8 @@ Other Android 17 facts the rewrite relies on:
 * **Configstore is gone.** SurfaceFlinger reads props directly and treats empty or `-1` as unset.
 * **Live durations are printed under `dumpsys SurfaceFlinger --scheduler`**, not `--vsync`.
 * **`frame_rate_multiple_threshold` T** separates fixed-rate content below T/2 fps from modes at or above T Hz (`RefreshRateSelector.cpp`). It is read at display registration, so a reboot applies it.
+* **The display power timer is read-only.** `ro.surface_flinger.set_display_power_timer_ms` has no `debug.sf` override, and SurfaceFlinger reads it once at start. It is dumped as `displayPowerTimer` under `dumpsys SurfaceFlinger --scheduler`, which is how the audit confirms what is running.
+* **SystemUI is not on the power-save allowlist** in AOSP `platform.xml`, and its uid is not exempt from app-standby buckets by default. Being persistent keeps it alive, but not out of a bucket.
 * **One UI 9 reportedly adds low-rate modes** on LTPO panels (20, 26.67 and 40 Hz have been seen on recent flagships). The module only reads them to describe the panel; profile fit uses the top rate.
 
 ## Build from source
