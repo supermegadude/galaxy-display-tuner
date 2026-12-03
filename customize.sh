@@ -20,6 +20,14 @@ ui_print "*************************************"
 ui_print "  Galaxy Display Tuner"
 ui_print "  $(grep_prop version "$MODPATH/module.prop")"
 ui_print "*************************************"
+ui_print "! USE AT YOUR OWN RISK. Rooting and modules"
+ui_print "  already carry risk. The author is not"
+ui_print "  responsible for bricks, boot loops, data"
+ui_print "  loss, Knox, warranty or any other damage."
+ui_print "  No warranty (GPL-3.0, sections 15-16)."
+ui_print "  Back up first; safe mode = hold Volume"
+ui_print "  Down during boot."
+ui_print "*************************************"
 
 # ---- Hard requirements: abort before anything is written ----
 [ "$BOOTMODE" = true ] ||

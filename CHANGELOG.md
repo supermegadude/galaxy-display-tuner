@@ -1,5 +1,10 @@
 # Changelog
 
+## v7.2.1
+
+* The installer now shows a use-at-your-own-risk disclaimer. The same disclaimer is at the top of the README and the release notes.
+* No changes to profiles, detection or safety logic.
+
 ## v7.2.0
 
 **Fork lineage**
