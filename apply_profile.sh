@@ -4,7 +4,7 @@
 #
 # Saves the choice (kept across reboots and module updates). Then:
 #   - refresh-rate floor, SystemUI bucket repair -> applied immediately
-#   - SurfaceFlinger props and wake boost -> set immediately, but SurfaceFlinger
+#   - SurfaceFlinger props, wake and touch boost -> set immediately, but SurfaceFlinger
 #                             reads them only at start, so they take effect
 #                             after a reboot
 # Output: one "key|value" per line for the WebUI.
@@ -34,6 +34,8 @@ conf_set PROFILE "$new"
 # post-fs-data snapshots firmware values each boot. If it has not run yet
 # (no reboot since install) nothing of ours is set, so snapshot now.
 [ -f "$STOCK" ] || snapshot_stock
+# A v7.3.0 snapshot has no touch timer entry; nothing has set it yet this boot.
+stock_add_missing "$TOUCH_TIMER_KEY"
 restore_stock_props
 
 if apply_sf_props "$new"; then
@@ -46,6 +48,7 @@ if boot_completed; then
   apply_refresh "$new"
   sysui_guard "$new"
   echo "refresh|$(settings get system min_refresh_rate)"
+  if psm_on; then echo "psm|1"; else echo "psm|0"; fi
 fi
 
 boot=$(cat "$BOOT_PROFILE" 2>/dev/null)

@@ -1,5 +1,43 @@
 # Changelog
 
+## v7.4.0
+
+**Touch response**
+* **Touch boost (Fast, Ultra):** SurfaceFlinger's `TouchTimer` ranks the panel's top rate first for a while after each touch, so a scroll that starts on a still screen doesn't ramp up from a low rate.
+  * AOSP already runs it at 200 ms unless the firmware sets `ro.surface_flinger.set_touch_timer_ms` lower, or turns off `enable_frame_rate_override`.
+  * Fast and Ultra make sure it runs for at least 200 ms. A shorter firmware value, including `0`, is raised with `resetprop` before SurfaceFlinger starts. A value already that long is left alone.
+  * Same guards as the wake boost: without `resetprop` the boost is skipped with an audit warning, and switching away restores the firmware value (SurfaceFlinger picks it up at the next reboot).
+  * A v7.3.0 firmware snapshot is upgraded in place, so a live switch right after updating still restores the right value.
+* **Audit:** new group "Touch response":
+  * the touch boost prop
+  * the `touchTimer` SurfaceFlinger actually runs
+  * the frame-rate override flag that sets the AOSP default
+  * the touch-controller scan rate, read only
+* **WebUI:**
+  * new **Touch → top rate** test: wait 1.5 s with your fingers off the screen, then tap. It reports the median time to the panel's top rate, the rate of the first frames, and runs reached. Taps that come too soon are refused.
+  * new "Touch→top Hz ms" column in Before / after
+  * each profile card shows its touch boost
+
+**Power Saving Mode**
+* Android 17 caps rendering at 60 Hz while Power Saving Mode is on (`DisplayModeDirector`, `PRIORITY_LOW_POWER_MODE_RENDER_RATE`). That vote outranks the refresh floor and peak-rate settings, and no setting lifts it. The module now detects it and does not override it:
+  * a WebUI banner
+  * audit rows in a new "Power Saving Mode" group; Ultra's floor gets a warning while the cap holds
+  * notes in the frame, wake and touch tests
+  * a line from the Action button and in the log
+* Test results taken in Power Saving Mode get their own row in Before / after.
+
+**Research**
+* New README section, "Community tweaks: what was evaluated". It covers Galaxy Max Hz-style Power Saving Mode and AOD overrides, Samsung touch-controller game mode, GPU minimum clocks, VSYNC phase offsets, input booster nodes and the SurfaceFlinger idle timer, with sources and the reason each was kept or left out.
+* No new sysfs writes. VSYNC phase offsets stay excluded, because they make SurfaceFlinger abort in the work-duration mode this module uses.
+
+**Verification:** tested in the device simulator, including the S23 Ultra configuration:
+* touch timer unset, 0, 500 ms, and frame-rate override off
+* 60, 90 and 120 Hz panels
+* Power Saving Mode on and off
+* an upgrade from a v7.3.0 snapshot with a live switch
+
+The WebUI was checked in a browser with a stubbed root bridge. Not yet run on physical hardware.
+
 ## v7.3.0
 
 **Screen wake and lock screen**

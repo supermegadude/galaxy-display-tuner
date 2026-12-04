@@ -76,7 +76,14 @@ else
   ui_print "  until the first boot detects the real rates."
 fi
 resetprop_bin >/dev/null ||
-  ui_print "! resetprop not found: the Fast / Ultra wake boost will be skipped."
+  ui_print "! resetprop not found: the Fast / Ultra wake and touch boosts will be skipped."
+fw_touch=$(getprop "$TOUCH_TIMER_KEY")
+if [ -n "$fw_touch" ]; then
+  ui_print "- Touch boost timer: firmware sets $fw_touch ms (Fast / Ultra make it at least $(profile_touch_ms fast) ms)."
+else
+  ui_print "- Touch boost timer: firmware sets none, so SurfaceFlinger runs the AOSP default."
+fi
+psm_on && ui_print "- Power Saving Mode is on: Android caps rendering at 60 Hz until it is turned off."
 
 # ---- Pre-flight: same checks post-fs-data repeats on every boot ----
 for k in $FATAL_RO_KEYS; do

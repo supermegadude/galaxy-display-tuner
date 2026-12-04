@@ -9,8 +9,8 @@ const PROFILE_ORDER = ['efficiency', 'balanced', 'fast', 'ultra', 'stock'];
 const PROFILE_COPY = {
   efficiency: { name: 'Efficiency', desc: 'Firmware frame timing. Low-frame-rate content (video, 30 fps games) no longer holds the panel at its top refresh rate.', wake: 'Screen wake and AOD: firmware behaviour. Best standby battery.' },
   balanced: { name: 'Balanced', desc: 'AOSP/Pixel reference frame timing. A safe default.', wake: 'Screen wake and AOD: firmware behaviour, so AOD battery is unchanged.' },
-  fast: { name: 'Fast', desc: 'Shorter frame budget for lower touch-to-display latency. Small risk of dropped frames in heavy apps.', wake: 'Screen wake: the panel runs at its top rate while the screen turns on and for 1 s after, so the lock screen and unlock are smooth from the first frame. May use a little more power during AOD on some panels.' },
-  ultra: { name: 'Ultra', desc: 'Tightest timing, and the panel held at its top refresh rate. Most responsive and most battery use. Heavy apps and games may stutter.', wake: 'Screen wake: same boost as Fast, then the floor keeps the top rate. Highest AOD and standby cost.', experimental: true },
+  fast: { name: 'Fast', desc: 'Shorter frame budget for lower touch-to-display latency. SurfaceFlinger\'s touch boost is kept on, so a scroll starts at the top rate. Small risk of dropped frames in heavy apps.', wake: 'Screen wake: the panel runs at its top rate while the screen turns on and for 1 s after, so the lock screen and unlock are smooth from the first frame. May use a little more power during AOD on some panels.' },
+  ultra: { name: 'Ultra', desc: 'Tightest timing, touch boost kept on, and the panel held at its top refresh rate. Most responsive and most battery use. Heavy apps and games may stutter.', wake: 'Screen wake: same boost as Fast, then the floor keeps the top rate. Highest AOD and standby cost.', experimental: true },
   stock: { name: 'Stock', desc: 'Module off. Firmware values everywhere.', wake: 'Screen wake and AOD: untouched.' },
 };
 const HISTORY_KEY = 'gdt.history.v1';
@@ -123,8 +123,8 @@ function parseStatus(text) {
     switch (f[0]) {
       case 'meta': meta[f[1]] = f.slice(2).join('|'); break;
       case 'prof': {
-        const [, name, lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits, wakeMs] = f;
-        profiles[name] = { lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits: fits !== '0', wakeMs };
+        const [, name, lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits, wakeMs, touchMs = ''] = f;
+        profiles[name] = { lateSf, lateApp, earlySf, earlyApp, glSf, glApp, minHz, threshold, requiredHz, fits: fits !== '0', wakeMs, touchMs };
         break;
       }
       case 'check': {
@@ -142,7 +142,7 @@ function parseStatus(text) {
 function sfSignature(p) {
   const d = State.profiles[p];
   if (!d) return '';
-  return [d.lateSf, d.lateApp, d.earlySf, d.earlyApp, d.glSf, d.glApp, d.threshold, d.wakeMs].join(',');
+  return [d.lateSf, d.lateApp, d.earlySf, d.earlyApp, d.glSf, d.glApp, d.threshold, d.wakeMs, d.touchMs].join(',');
 }
 
 async function loadStatus() {
@@ -185,6 +185,7 @@ function renderAll() {
   ].filter(Boolean).join(' · ');
   renderLegend();
   renderBanner();
+  renderPsm();
   renderProfiles();
   renderAudit();
   $('log').textContent = State.log.join('\n') || '(empty)';
@@ -229,6 +230,22 @@ function renderBanner() {
   }
 }
 
+/* Power Saving Mode caps rendering at 60 Hz (DisplayModeDirector), so the
+ * tests would measure the cap. Shown as its own banner; never overridden. */
+function psmOn() { return State.meta.psm === '1'; }
+function renderPsm() { $('psm-banner').hidden = !psmOn(); }
+
+/* Re-read Power Saving Mode just before a test: it can change while the
+ * WebUI is open, and every result is tagged with it. */
+async function refreshPsm() {
+  if (!Bridge.native) return;
+  const r = await Bridge.exec('settings get global low_power', 5000);
+  if (r.errno === 0) {
+    State.meta.psm = r.stdout.trim() === '1' ? '1' : '0';
+    renderPsm();
+  }
+}
+
 function renderProfiles() {
   const m = State.meta;
   $('bridge-chip').textContent = 'Root bridge OK';
@@ -255,6 +272,7 @@ function renderProfiles() {
     if (d.threshold) tags.push(el('span', { class: 'tag', text: `content under ${Number(d.threshold) / 2} fps can leave ${d.threshold} Hz` }));
     else if (p === 'efficiency') tags.push(el('span', { class: 'tag', text: 'no high-rate modes: same as Stock here' }));
     tags.push(el('span', { class: 'tag', text: d.wakeMs ? `wake boost ${d.wakeMs} ms` : 'firmware wake' }));
+    tags.push(el('span', { class: 'tag', text: d.touchMs ? `touch boost ≥ ${d.touchMs} ms` : 'firmware touch boost' }));
     if (copy.experimental) tags.push(el('span', { class: 'tag exp', text: 'experimental' }));
     if (m.boot_profile && sfSignature(p) === sfSignature(m.boot_profile)) {
       tags.push(el('span', { class: 'tag run', text: 'SF running this timing' }));
@@ -285,7 +303,7 @@ function renderAudit() {
   const sum = Object.entries(counts).filter(([, n]) => n).map(([s, n]) => el('span', { class: `pill ${s}`, text: `${n} ${s}` }));
   $('audit-summary').replaceChildren(...sum, el('span', { class: 'muted small', text: ` checked ${new Date().toLocaleTimeString()}` }));
 
-  const groups = { device: 'Device & panel', wake: 'Screen wake & lock screen', safety: 'Safety', props: 'Live SurfaceFlinger properties', running: 'What SurfaceFlinger is running', refresh: 'Refresh rate' };
+  const groups = { device: 'Device & panel', power: 'Power Saving Mode', wake: 'Screen wake & lock screen', touch: 'Touch response', safety: 'Safety', props: 'Live SurfaceFlinger properties', running: 'What SurfaceFlinger is running', refresh: 'Refresh rate' };
   const out = [];
   for (const [g, title] of Object.entries(groups)) {
     const rows = State.checks.filter((c) => c.group === g);
@@ -390,12 +408,20 @@ function runningLabel() {
   if (!Bridge.native) return 'no bridge';
   return State.meta.boot_profile || 'unknown';
 }
+/* Results taken in Power Saving Mode are kept apart: they show the 60 Hz cap. */
+function runKey(r) { return r.psm ? `${r.running}+psm` : r.running; }
+function runName(key) {
+  const psm = key.endsWith('+psm');
+  const base = psm ? key.slice(0, -4) : key;
+  const name = PROFILE_COPY[base] ? PROFILE_COPY[base].name : base;
+  return psm ? `${name} (power saving)` : name;
+}
 function loadHistory() {
   try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; } catch (_) { return []; }
 }
 function saveResult(test, metrics) {
   const h = loadHistory();
-  h.push({ test, running: runningLabel(), selected: State.meta.profile || '', at: Date.now(), metrics });
+  h.push({ test, running: runningLabel(), selected: State.meta.profile || '', psm: psmOn(), at: Date.now(), metrics });
   try { localStorage.setItem(HISTORY_KEY, JSON.stringify(h.slice(-60))); } catch (_) { /* storage full or blocked */ }
   renderCompare();
 }
@@ -403,22 +429,24 @@ function renderCompare() {
   const h = loadHistory();
   const latest = {};
   for (const r of h) {
-    latest[r.running] = latest[r.running] || {};
-    latest[r.running][r.test] = r.metrics;
+    const k = runKey(r);
+    latest[k] = latest[k] || {};
+    latest[k][r.test] = r.metrics;
   }
   const rows = Object.entries(latest);
   if (!rows.length) {
     $('compare').replaceChildren(el('tr', {}, el('td', { class: 'muted', text: 'No results yet.' })));
     return;
   }
-  const head = el('tr', {}, ...['SF timing', 'Hz', 'Jitter ms', 'Smooth %', 'Touch→frame ms', 'Touch Hz', 'Scroll smooth %', 'Wake→top Hz ms'].map((t) => el('th', { text: t })));
+  const head = el('tr', {}, ...['SF timing', 'Hz', 'Jitter ms', 'Smooth %', 'Touch→frame ms', 'Touch Hz', 'Touch→top Hz ms', 'Scroll smooth %', 'Wake→top Hz ms'].map((t) => el('th', { text: t })));
   const body = rows.map(([run, t]) => el('tr', {},
-    el('td', { text: PROFILE_COPY[run] ? PROFILE_COPY[run].name : run }),
+    el('td', { text: runName(run) }),
     el('td', { text: t.frame ? fmt(t.frame.hz, 0) : '–' }),
     el('td', { text: t.frame ? fmt(t.frame.jitter, 2) : '–' }),
     el('td', { text: t.frame ? fmt(t.frame.smooth, 1) : '–' }),
     el('td', { text: t.touch ? fmt(t.touch.toFrame, 1) : '–' }),
     el('td', { text: t.touchrate ? fmt(t.touchrate.hz, 0) : '–' }),
+    el('td', { text: t.touchramp ? (Number.isFinite(t.touchramp.toTop) ? fmt(t.touchramp.toTop, 0) : 'not reached') : '–' }),
     el('td', { text: t.scroll ? fmt(t.scroll.smooth, 1) : '–' }),
     el('td', { text: t.wake ? (Number.isFinite(t.wake.toTop) ? fmt(t.wake.toTop, 0) : 'not reached') : '–' })));
   $('compare').replaceChildren(head, ...body);
@@ -433,6 +461,7 @@ const FrameTest = {
     if (this.running) return;
     this.running = true;
     $('frame-btn').disabled = true;
+    await refreshPsm();
     const ball = $('ball');
     const stage = $('frame-stage');
     const canvas = $('frame-graph');
@@ -466,7 +495,9 @@ const FrameTest = {
       tiles.push(['of top rate', `${fmt((100 * st.hz) / peak, 0)} %`]);
     }
     metricTiles('frame-metrics', tiles);
-    if (Number.isFinite(peak) && st.hz < peak * 0.9) {
+    if (psmOn() && Number.isFinite(st.hz) && st.hz < 65) {
+      $('frame-note').textContent = `Power Saving Mode is on, so Android caps rendering at 60 Hz. This result shows the cap, not the profile. Turn Power Saving Mode off and run it again.`;
+    } else if (Number.isFinite(peak) && st.hz < peak * 0.9) {
       const ultra = State.profiles.ultra;
       const hint = ultra && ultra.fits ? ' Ultra holds the top rate.' : '';
       $('frame-note').textContent = `This WebView ran at about ${fmt(st.hz, 0)} Hz on a ${peak} Hz panel. One UI adaptive refresh or Motion smoothness set to Standard can cap it.${hint}`;
@@ -615,6 +646,139 @@ const TouchTest = {
       saveResult('touch', { handler: med('handler'), toFrame: med('toFrame'), toNext: med('toNext') });
     }
     if (n === 0) this.saved = false;
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* Test 2b: touch -> top refresh rate (SurfaceFlinger touch boost)       */
+/* ------------------------------------------------------------------ */
+/* With nothing on screen changing, adaptive and LTPO panels drop below their
+ * top rate. A touch resets SurfaceFlinger's TouchTimer, which ranks the top
+ * rate first for set_touch_timer_ms (Scheduler::touchTimerCallback). This
+ * test waits for the page to be idle, then on a tap animates a bar every
+ * frame for 0.5 s and times, from the kernel touch timestamp, how soon three
+ * frame intervals in a row are within 20 % of a top-rate frame. The
+ * animation itself also votes for a high rate after a few frames, so a fast
+ * result shows the boost; a slow one shows it missing. */
+const RampTest = {
+  RUNS: 5,
+  IDLE_MS: 1500,
+  WINDOW_MS: 500,
+  runs: [],
+  busy: false,
+  lastActivity: 0,
+  prevActivity: 0,
+  init() {
+    const pad = $('ramp-pad');
+    // Any touch or scroll anywhere restarts the touch timer: track it. This
+    // capture listener runs before the pad's own handler, so the activity
+    // before the current tap is kept in prevActivity.
+    const mark = () => {
+      if (this.busy) return;
+      this.prevActivity = this.lastActivity;
+      this.lastActivity = performance.now();
+    };
+    document.addEventListener('pointerdown', mark, true);
+    document.addEventListener('scroll', mark, { capture: true, passive: true });
+    pad.addEventListener('pointerdown', (e) => this.down(e));
+    $('ramp-reset').addEventListener('click', () => this.reset());
+    this.lastActivity = performance.now();
+    this.prevActivity = this.lastActivity;
+    this.tickIdle();
+  },
+  status(text) { $('ramp-status').textContent = text; },
+  othersAnimating() { return FrameTest.running || ScrollTest.auto || !!ScrollTest.manual || WakeTest.collecting; },
+  /* Label the pad while it waits for the panel to settle. The DOM is
+   * touched only when the label changes: a repaint every tick would itself
+   * keep the panel from dropping to a lower rate. */
+  tickIdle() {
+    const pad = $('ramp-pad');
+    const label = $('ramp-label');
+    const left = this.IDLE_MS - (performance.now() - this.lastActivity);
+    const done = this.runs.length >= this.RUNS;
+    if (!this.busy && !done) {
+      const text = left > 0 ? 'Hands off…' : `Tap now (${this.runs.length}/${this.RUNS})`;
+      if (label.textContent !== text) label.textContent = text;
+      if (pad.classList.contains('wait') !== left > 0) pad.classList.toggle('wait', left > 0);
+    }
+    setTimeout(() => this.tickIdle(), 250);
+  },
+  down(e) {
+    e.preventDefault();
+    if (this.busy || this.runs.length >= this.RUNS) return;
+    const { t } = TouchTest.eventTime(e);
+    // The capture listener already stamped this tap: judge idle time from
+    // the activity before it, kept in prevActivity.
+    const idle = t - this.prevActivity;
+    if (idle < this.IDLE_MS || this.othersAnimating()) {
+      this.status('Too soon: the panel had no time to drop to a lower rate. Keep your fingers off the screen for 1.5 s, then tap.');
+      return;
+    }
+    this.busy = true;
+    this.status('Recording 0.5 s…');
+    $('ramp-label').textContent = 'Recording…';
+    const bar = $('ramp-bar');
+    const span = Math.max(0, $('ramp-pad').clientWidth - bar.clientWidth);
+    const stamps = [];
+    const tick = (ts) => {
+      stamps.push(ts);
+      bar.style.transform = `translateX(${((stamps.length * 7) % 100) / 100 * span}px)`;
+      if (ts - t < this.WINDOW_MS) requestAnimationFrame(tick);
+      else this.finish(t, stamps, idle);
+    };
+    requestAnimationFrame(tick);
+  },
+  finish(t, stamps, idle) {
+    const intervals = [];
+    for (let i = 1; i < stamps.length; i++) intervals.push(stamps[i] - stamps[i - 1]);
+    const peak = panelPeak();
+    const target = Number.isFinite(peak) ? 1000 / peak : quantile([...intervals].sort((a, b) => a - b), 0.25);
+    let toTop = NaN;
+    for (let i = 0; i + 3 <= intervals.length; i++) {
+      if (intervals.slice(i, i + 3).every((v) => v <= target * 1.2)) { toTop = Math.max(0, stamps[i] - t); break; }
+    }
+    const first = intervals.slice(0, 3).sort((a, b) => a - b);
+    const firstHz = first.length ? 1000 / quantile(first, 0.5) : NaN;
+    this.runs.push({ toTop, firstHz, idle });
+    this.busy = false;
+    this.lastActivity = performance.now();
+    this.render();
+  },
+  reset() {
+    this.runs = []; this.saved = false; this.busy = false;
+    this.lastActivity = performance.now();
+    $('ramp-metrics').replaceChildren();
+    this.status('');
+  },
+  render() {
+    const n = this.runs.length;
+    const reached = this.runs.filter((r) => Number.isFinite(r.toTop));
+    const medOf = (arr) => quantile(arr.sort((a, b) => a - b), 0.5);
+    const toTop = reached.length * 2 > n ? medOf(reached.map((r) => r.toTop)) : NaN;
+    const firstHz = medOf(this.runs.map((r) => r.firstHz).filter(Number.isFinite));
+    const peak = panelPeak();
+    metricTiles('ramp-metrics', [
+      ['touch → top rate (median)', Number.isFinite(toTop) ? `${fmt(toTop, 0)} ms` : 'not reached'],
+      ['first frames after touch', `${fmt(firstHz, 0)} Hz`],
+      ['reached top rate', `${reached.length}/${n}`],
+      ['runs', `${n}/${this.RUNS}`],
+      ...(Number.isFinite(peak) ? [['panel top rate', `${peak} Hz`]] : []),
+    ]);
+    const prof = State.profiles[State.meta.boot_profile];
+    const boosted = prof && prof.touchMs;
+    let note;
+    if (psmOn()) note = 'Power Saving Mode is on: Android caps rendering at 60 Hz, so the top rate cannot be reached.';
+    else if (Number.isFinite(peak) && peak <= 60) note = 'This panel has no rate above 60 Hz, so there is nothing for the touch boost to raise.';
+    else if (!Number.isFinite(toTop)) note = `Frames did not reach the panel's top rate within 0.5 s.${boosted ? ' Check the Touch response rows in the audit.' : ' Fast and Ultra make sure the touch boost runs.'}`;
+    else if (toTop <= 50) note = 'The panel was at, or reached, its top rate within a few frames of the touch.';
+    else note = `The panel took ${fmt(toTop, 0)} ms to reach its top rate after the touch.`;
+    this.status(n < this.RUNS ? `${note} Wait 1.5 s, then tap again.` : `${note} Done: Reset to repeat, or switch profile, reboot and compare.`);
+    if (n === this.RUNS && !this.saved) {
+      this.saved = true;
+      $('ramp-label').textContent = 'Done: Reset to repeat';
+      $('ramp-pad').classList.remove('wait');
+      saveResult('touchramp', { toTop, firstHz, reached: reached.length, runs: n });
+    }
   },
 };
 
@@ -776,7 +940,8 @@ const WakeTest = {
     ]);
     const notes = [];
     if (offMs < 2000) notes.push('The page was hidden for under 2 s, which is probably an app switch, not a screen-off. Lock the screen for 5 s or more.');
-    if (Number.isFinite(peak) && res.hzEarly < peak * 0.8) notes.push(`Frames started below the panel's ${peak} Hz top rate. Fast and Ultra's wake boost targets this.`);
+    if (psmOn()) notes.push('Power Saving Mode is on: Android caps rendering at 60 Hz, so the top rate cannot be reached.');
+    else if (Number.isFinite(peak) && res.hzEarly < peak * 0.8) notes.push(`Frames started below the panel's ${peak} Hz top rate. Fast and Ultra's wake boost targets this.`);
     this.status(notes.join(' ') || 'Done. Arm again to repeat, or switch profile, reboot and compare.');
     saveResult('wake', res);
     if (Bridge.native) loadStatus();
@@ -800,6 +965,7 @@ function init() {
   renderLegend();
   TouchTest.init();
   TouchTest.render();
+  RampTest.init();
   ScrollTest.init();
   WakeTest.init();
   $('frame-btn').addEventListener('click', () => FrameTest.run());

@@ -16,6 +16,7 @@ SKIP_REASON="$STATE_DIR/skip_reason"          # why SF timing was left stock (sa
 REFRESH_ORIG="$STATE_DIR/min_refresh_rate.orig"
 PANEL="$STATE_DIR/panel.conf"                 # detected display modes (see detect_panel)
 WAKE_NOTE="$STATE_DIR/wake_note"              # why the wake boost was not applied this boot
+TOUCH_NOTE="$STATE_DIR/touch_note"            # why the touch boost timer was left at firmware
 PROC=/proc
 SYSUI=com.android.systemui
 
@@ -109,9 +110,25 @@ profile_wake_ms() {
   esac
 }
 
+# Touch boost: ro.surface_flinger.set_touch_timer_ms (ms). Each touch resets
+# SurfaceFlinger's TouchTimer; while it runs, RefreshRateSelector ranks the
+# top refresh rate first and layer history is cleared for a fresh frame-rate
+# guess (Scheduler::startTimers / touchTimerCallback, android-17.0.0_r2). So
+# the first frames of a scroll after the screen sat idle at a low rate already
+# run at the top rate. AOSP defaults the timer to 200 ms when
+# ro.surface_flinger.enable_frame_rate_override is not false, else to 0 (off).
+# The latency profiles make sure it runs for at least this long; a firmware
+# value that is already as long is left alone. Values must stay above 100 ms:
+# touch hints reach SurfaceFlinger about every 100 ms.
+profile_touch_ms() {
+  case "$1" in
+    fast|ultra) echo 200 ;;
+  esac
+}
+
 # What SurfaceFlinger must restart to pick up. Equal signatures = no reboot needed.
 sf_signature() {
-  echo "$(profile_durations "$1")|$(profile_threshold "$1")|$(profile_wake_ms "$1")"
+  echo "$(profile_durations "$1")|$(profile_threshold "$1")|$(profile_wake_ms "$1")|$(profile_touch_ms "$1")"
 }
 
 valid_profile() {
@@ -139,6 +156,7 @@ MANAGED_KEYS="$DURATIONS_FLAG $THRESHOLD_KEY $DURATION_KEYS $FATAL_DEBUG_KEYS"
 # resetprop can change ro.* props, and only before SurfaceFlinger starts.
 WAKE_TIMER_KEY=ro.surface_flinger.set_display_power_timer_ms
 TOUCH_TIMER_KEY=ro.surface_flinger.set_touch_timer_ms
+FRAME_RATE_OVERRIDE_KEY=ro.surface_flinger.enable_frame_rate_override   # picks the touch timer default
 
 SCRIPT_TAG=${SCRIPT_TAG:-module}
 
@@ -203,6 +221,9 @@ boot_completed() {
 # ---------------------------------------------------------------------------
 # Device capabilities. Nothing here is model-specific: the module reads what
 # the device reports and never writes sysfs or vendor nodes.
+# (v7.4.0 research: touch-controller "game mode" commands, GPU clock floors
+# and Power Saving Mode overrides were evaluated and left out. See README,
+# "Community tweaks: what was evaluated".)
 # ---------------------------------------------------------------------------
 
 # "119.99999" -> 120, "26.666666" -> 27, "60.0" -> 60
@@ -349,10 +370,48 @@ snapshot_stock() {
     echo "$_k.experimental=$(getprop "$_k.experimental")" >> "$STOCK"
   done
   echo "$WAKE_TIMER_KEY=$(getprop "$WAKE_TIMER_KEY")" >> "$STOCK"
+  echo "$TOUCH_TIMER_KEY=$(getprop "$TOUCH_TIMER_KEY")" >> "$STOCK"
 }
 
 stock_value() {
   sed -n "s/^$1=//p" "$STOCK" 2>/dev/null | head -n 1
+}
+
+# A snapshot taken by an older version lacks newer keys. Record the live value
+# while it is still the firmware one (before this version has set anything).
+stock_add_missing() {
+  [ -f "$STOCK" ] || return 0
+  for _k in "$@"; do
+    grep -q "^$_k=" "$STOCK" || echo "$_k=$(getprop "$_k")" >> "$STOCK"
+  done
+}
+
+# Firmware touch timer as SurfaceFlinger would run it: the firmware prop if
+# set, otherwise the AOSP default (200 ms, or 0 when frame-rate override is
+# off). android::base::ParseBool spellings.
+touch_fw_ms() {
+  if grep -q "^$TOUCH_TIMER_KEY=" "$STOCK" 2>/dev/null; then
+    _t=$(stock_value "$TOUCH_TIMER_KEY")
+  else
+    _t=$(getprop "$TOUCH_TIMER_KEY")   # older snapshot: nothing has set it yet
+  fi
+  case "$_t" in
+    ''|*[!0-9]*) ;;
+    *) echo "$_t"; return 0 ;;
+  esac
+  case "$(getprop "$FRAME_RATE_OVERRIDE_KEY")" in
+    0|n|no|off|false) echo 0 ;;
+    *) echo 200 ;;
+  esac
+}
+
+# Power Saving Mode (Settings.Global.LOW_POWER_MODE). While it is on,
+# DisplayModeDirector votes the render rate down to [0, 60] Hz at
+# PRIORITY_LOW_POWER_MODE_RENDER_RATE, which outranks min_refresh_rate and
+# peak_refresh_rate (Vote.java, android-17.0.0_r2). Nothing outside
+# system_server can lift that cap, so the module reports it and leaves it be.
+psm_on() {
+  [ "$(settings get global low_power 2>/dev/null)" = 1 ]
 }
 
 # Put back every prop recorded in $STOCK. The flag goes first so SurfaceFlinger
@@ -369,20 +428,23 @@ restore_stock_props() {
     [ "$_cur" = "$_val" ] && continue
     setprop "$_k" "${_val:-$(neutral_value "$_k")}"
   done < "$STOCK"
-  restore_wake
+  restore_ro "$WAKE_TIMER_KEY"
+  restore_ro "$TOUCH_TIMER_KEY"
 }
 
-# Put the wake timer back to its firmware value (or remove it if firmware had
-# none). ro.* props reset on every reboot anyway; this covers live switches.
-restore_wake() {
-  _orig=$(stock_value "$WAKE_TIMER_KEY")
-  _cur=$(getprop "$WAKE_TIMER_KEY")
+# Put a read-only timer back to its firmware value (or remove it if firmware
+# had none). ro.* props reset on every reboot anyway; this covers live
+# switches. A key missing from the snapshot was never set by the module.
+restore_ro() {
+  grep -q "^$1=" "$STOCK" 2>/dev/null || return 0
+  _orig=$(stock_value "$1")
+  _cur=$(getprop "$1")
   [ "$_cur" = "$_orig" ] && return 0
   _rp=$(resetprop_bin) || return 0
   if [ -z "$_orig" ]; then
-    "$_rp" -d "$WAKE_TIMER_KEY" >/dev/null 2>&1
+    "$_rp" -d "$1" >/dev/null 2>&1
   else
-    "$_rp" "$WAKE_TIMER_KEY" "$_orig" >/dev/null 2>&1
+    "$_rp" "$1" "$_orig" >/dev/null 2>&1
   fi
 }
 
@@ -413,13 +475,40 @@ apply_wake() {
   fi
 }
 
+# Make sure the touch boost timer runs for at least the profile's time. Like
+# apply_wake, it never fails the profile: anything that stops it is recorded
+# in $TOUCH_NOTE instead.
+apply_touch() {
+  rm -f "$TOUCH_NOTE"
+  _ms=$(profile_touch_ms "$1")
+  [ -n "$_ms" ] || return 0
+  _fw=$(touch_fw_ms)
+  if [ "$_fw" -ge "$_ms" ]; then
+    echo "firmware already runs the touch timer at $_fw ms; left as is" > "$TOUCH_NOTE"
+    log "Touch boost: $(cat "$TOUCH_NOTE")."
+    return 0
+  fi
+  if ! _rp=$(resetprop_bin); then
+    echo "resetprop not found; touch timer left at $_fw ms" > "$TOUCH_NOTE"
+    log "Touch boost: $(cat "$TOUCH_NOTE")."
+    return 0
+  fi
+  "$_rp" "$TOUCH_TIMER_KEY" "$_ms" >/dev/null 2>&1
+  if [ "$(getprop "$TOUCH_TIMER_KEY")" = "$_ms" ]; then
+    log "Touch boost: $TOUCH_TIMER_KEY=$_ms (firmware ran $_fw ms)."
+  else
+    echo "resetprop could not set $TOUCH_TIMER_KEY" > "$TOUCH_NOTE"
+    log "Touch boost: $(cat "$TOUCH_NOTE")."
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Apply one profile's SurfaceFlinger props. Caller restores stock first.
 # Returns 0 when the profile's props are in place, 1 when it stood down.
 # ---------------------------------------------------------------------------
 apply_sf_props() {
   _p=$1
-  rm -f "$APPLIED" "$SKIP_REASON" "$WAKE_NOTE"
+  rm -f "$APPLIED" "$SKIP_REASON" "$WAKE_NOTE" "$TOUCH_NOTE"
 
   _thr=$(profile_threshold "$_p")
   [ -n "$_thr" ] && setprop "$THRESHOLD_KEY" "$_thr"
@@ -485,6 +574,7 @@ apply_sf_props() {
   done
 
   apply_wake "$_p"
+  apply_touch "$_p"
 
   # Flag last: durations mode turns on only once everything above is consistent.
   setprop "$DURATIONS_FLAG" 1
@@ -503,6 +593,7 @@ apply_refresh() {
     [ -f "$REFRESH_ORIG" ] || settings get system min_refresh_rate > "$REFRESH_ORIG"
     settings put system min_refresh_rate "$_hz"
     log "min_refresh_rate set to $_hz (One UI may still override this)."
+    psm_on && log "Power Saving Mode is on: Android caps rendering at 60 Hz until it is turned off."
   elif [ -f "$REFRESH_ORIG" ]; then
     _orig=$(cat "$REFRESH_ORIG")
     if [ -z "$_orig" ] || [ "$_orig" = null ]; then

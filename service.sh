@@ -3,7 +3,8 @@
 # 1. Watches for a SurfaceFlinger crash loop until boot completes and self-heals.
 # 2. Clears the bootloop counter once boot completes.
 # 3. Re-detects the panel's refresh rates (cached for the next post-fs-data).
-# 4. Applies the profile's live part (refresh-rate floor, SystemUI bucket repair).
+# 4. Applies the profile's live part (refresh-rate floor, SystemUI bucket repair)
+#    and notes Power Saving Mode, which caps rendering at 60 Hz while on.
 # 5. Logs what SurfaceFlinger actually applied and shows status in the root manager.
 
 MODDIR=${0%/*}
@@ -47,8 +48,11 @@ sysui_guard "$(current_profile)"
 
 # Record what SurfaceFlinger is really using (VsyncConfiguration is dumped by
 # the scheduler section, Scheduler.cpp), for before/after comparison.
-vsync=$(dumpsys SurfaceFlinger --scheduler 2>/dev/null | grep -E 'duration:' | head -n 4)
+sched=$(dumpsys SurfaceFlinger --scheduler 2>/dev/null)
+vsync=$(printf '%s\n' "$sched" | grep -E 'duration:' | head -n 4)
 [ -n "$vsync" ] && log "SurfaceFlinger vsync config:
 $vsync"
+timers=$(printf '%s\n' "$sched" | grep -E 'touchTimer|displayPowerTimer' | head -n 2 | sed 's/^[[:space:]]*//' | tr '\n' ' ')
+[ -n "$timers" ] && log "SurfaceFlinger timers: $timers"
 
 refresh_status

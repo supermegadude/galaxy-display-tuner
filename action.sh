@@ -37,6 +37,9 @@ case "$result" in
                   echo "  $(echo "$result" | sed -n 's/^sf|standby|//p')" ;;
 esac
 case "$result" in
+  *"psm|1"*) echo "Power Saving Mode is on: Android caps rendering at 60 Hz until you turn it off." ;;
+esac
+case "$result" in
   *"reboot|1"*) echo "Reboot to apply the SurfaceFlinger timing for '$next'." ;;
   *)            echo "Applied. No reboot needed." ;;
 esac

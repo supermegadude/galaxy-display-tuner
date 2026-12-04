@@ -5,7 +5,7 @@
 #
 # Output, one record per line, fields separated by "|":
 #   meta|key|value
-#   prof|name|lateSf|lateApp|earlySf|earlyApp|glSf|glApp|minHz|threshold|requiredHz|fits|wakeMs
+#   prof|name|lateSf|lateApp|earlySf|earlyApp|glSf|glApp|minHz|threshold|requiredHz|fits|wakeMs|touchMs
 #   check|id|group|label|expected|actual|state|note
 #       state: pass | fail | pending | warn | info
 #   log|line
@@ -51,12 +51,14 @@ meta android "$(getprop ro.build.version.release)"
 meta api "$(getprop ro.build.version.sdk)"
 meta oneui "$(getprop ro.build.version.oneui)"
 meta disabled "$([ -f "$MODDIR/disable" ] && echo 1 || echo 0)"
+psm=0; psm_on && psm=1
+meta psm "$psm"
 
 for p in $PROFILES; do
   durs=$(profile_durations "$p") || durs="- - - - - -"
   fits=0; profile_fits "$p" && fits=1
   # shellcheck disable=SC2086  # split the six values into fields
-  echo "prof|$p|$(echo $durs | tr ' ' '|')|$(profile_min_hz "$p")|$(profile_threshold "$p")|$(profile_required_hz "$p")|$fits|$(profile_wake_ms "$p")"
+  echo "prof|$p|$(echo $durs | tr ' ' '|')|$(profile_min_hz "$p")|$(profile_threshold "$p")|$(profile_required_hz "$p")|$fits|$(profile_wake_ms "$p")|$(profile_touch_ms "$p")"
 done
 
 # --- Device and panel (detected, informational) ---------------------------
@@ -141,7 +143,8 @@ fi
 # --- What SurfaceFlinger is running --------------------------------------
 # VsyncConfiguration::dump() via the scheduler section prints the late config
 # first: "app duration: N ns   SF duration: N ns".
-line=$(dumpsys SurfaceFlinger --scheduler 2>/dev/null | grep -m 1 '^[[:space:]]*app duration:')
+sched=$(dumpsys SurfaceFlinger --scheduler 2>/dev/null)
+line=$(printf '%s\n' "$sched" | grep -m 1 '^[[:space:]]*app duration:')
 run_app=$(printf '%s' "$line" | sed -n 's/.*app duration:[[:space:]]*\([-0-9]*\) ns.*/\1/p')
 run_sf=$(printf '%s' "$line" | sed -n 's/.*SF duration:[[:space:]]*\([-0-9]*\) ns.*/\1/p')
 
@@ -196,7 +199,7 @@ else
 fi
 
 # What SurfaceFlinger runs: Scheduler::dump prints displayPowerTimer per display.
-wl=$(dumpsys SurfaceFlinger --scheduler 2>/dev/null | grep -m 1 'displayPowerTimer')
+wl=$(printf '%s\n' "$sched" | grep -m 1 'displayPowerTimer')
 if [ -z "$wl" ]; then
   row wake_run wake "SurfaceFlinger: wake boost running" "${wake_ms:-firmware}" "unavailable" info "No displayPowerTimer line in dumpsys SurfaceFlinger --scheduler"
 else
@@ -213,8 +216,55 @@ else
   fi
 fi
 
-touch_ms=$(getprop "$TOUCH_TIMER_KEY")
-row touch_timer wake "Touch boost timer (firmware)" "-" "${touch_ms:-AOSP default}${touch_ms:+ ms}" info "Holds the top rate while you type a PIN or swipe. Read only."
+# --- Touch response ---------------------------------------------------------
+# Touch boost timer: each touch resets SurfaceFlinger's TouchTimer, and while
+# it runs the top refresh rate ranks first (Scheduler::startTimers).
+touch_note=$(cat "$TOUCH_NOTE" 2>/dev/null)
+touch_want=""
+[ -z "$skip" ] && touch_want=$(profile_touch_ms "$profile")
+touch_fw=$(touch_fw_ms)
+touch_now=$(getprop "$TOUCH_TIMER_KEY")
+touch_fw_prop=$(stock_value "$TOUCH_TIMER_KEY")
+grep -q "^$TOUCH_TIMER_KEY=" "$STOCK" 2>/dev/null || touch_fw_prop=$touch_now   # v7.3.0 snapshot
+if [ -n "$touch_want" ] && [ -n "$touch_note" ]; then
+  case "$touch_note" in
+    firmware*) row touch_prop touch "Touch boost timer" ">= $touch_want ms" "${touch_now:-unset} (runs $touch_fw ms)" pass "$touch_note" ;;
+    *) row touch_prop touch "Touch boost timer" ">= $touch_want ms" "${touch_now:-unset} (runs $touch_fw ms)" warn "$touch_note" ;;
+  esac
+elif [ -n "$touch_want" ]; then
+  if [ "$touch_now" = "$touch_want" ]; then
+    row touch_prop touch "Touch boost timer" ">= $touch_want ms" "$touch_now ms" pass "Firmware ran $touch_fw ms. Top rate for $touch_want ms after each touch."
+  else
+    row touch_prop touch "Touch boost timer" ">= $touch_want ms" "${touch_now:-unset}" fail "Not set. Switch profile again or reboot."
+  fi
+elif [ "$touch_now" = "$touch_fw_prop" ]; then
+  row touch_prop touch "Touch boost timer" "firmware" "${touch_now:-unset (AOSP default)}" pass "This profile keeps the firmware touch timer ($touch_fw ms)"
+else
+  row touch_prop touch "Touch boost timer" "${touch_fw_prop:-unset} (firmware)" "${touch_now:-unset}" fail "Not the firmware value"
+fi
+
+# What SurfaceFlinger runs: Scheduler::dump prints touchTimer.
+tl=$(printf '%s\n' "$sched" | grep -m 1 'touchTimer')
+touch_exp=$touch_fw
+[ -n "$touch_want" ] && [ -z "$touch_note" ] && touch_exp=$touch_want
+[ "$touch_exp" = 0 ] && touch_exp=""
+if [ -z "$tl" ]; then
+  row touch_run touch "SurfaceFlinger: touch boost running" "${touch_exp:-off}${touch_exp:+ ms}" "unavailable" info "No touchTimer line in dumpsys SurfaceFlinger --scheduler"
+else
+  touch_run=$(printf '%s' "$tl" | sed -n 's/.*touchTimer[^0-9]*\([0-9][0-9]*\).*/\1/p')
+  if [ "${touch_run:-}" = "${touch_exp:-}" ]; then
+    row touch_run touch "SurfaceFlinger: touch boost running" "${touch_exp:-off}${touch_exp:+ ms}" "${touch_run:-off}${touch_run:+ ms}" pass "Run the Touch → top rate test to see it work"
+  elif [ "$reboot_needed" = 1 ]; then
+    row touch_run touch "SurfaceFlinger: touch boost running" "${touch_exp:-off}${touch_exp:+ ms}" "${touch_run:-off}${touch_run:+ ms}" pending "SurfaceFlinger reads this only at start: reboot to apply"
+  elif [ -n "$touch_run" ] && [ -n "$touch_exp" ] && [ "$touch_run" -gt "$touch_exp" ]; then
+    row touch_run touch "SurfaceFlinger: touch boost running" "${touch_exp} ms" "$touch_run ms" pass "A longer timer than expected (vendor value): still a touch boost"
+  else
+    row touch_run touch "SurfaceFlinger: touch boost running" "${touch_exp:-off}${touch_exp:+ ms}" "${touch_run:-off}${touch_run:+ ms}" fail "Prop is set but SurfaceFlinger runs another value"
+  fi
+fi
+fro=$(getprop "$FRAME_RATE_OVERRIDE_KEY")
+row touch_fro touch "Frame-rate override (sets the AOSP touch timer default)" "-" "${fro:-unset (true)}" info "When off and the firmware sets no timer, AOSP runs no touch boost at all"
+row touch_tsp touch "Touch-controller scan rate" "firmware" "not changed" info "Samsung's touch firmware sets the scan rate; the Touch test's drag measures it. No public driver source documents a safe game-mode command."
 
 oom=$(sysui_oom_adj)
 if [ -z "$oom" ]; then
@@ -248,7 +298,11 @@ if [ "$booted" != 1 ]; then
   row min_refresh refresh "Refresh-rate floor" "${hz:-not forced}" "boot in progress" info ""
 elif [ -n "$hz" ]; then
   if [ "${min_now%.0}" = "$hz" ]; then
-    row min_refresh refresh "Refresh-rate floor" "$hz Hz" "$min_now" pass "The Frame pacing test should report about $hz Hz"
+    if [ "$psm" = 1 ]; then
+      row min_refresh refresh "Refresh-rate floor" "$hz Hz" "$min_now" pass "Set. Power Saving Mode caps rendering at 60 Hz until it is turned off"
+    else
+      row min_refresh refresh "Refresh-rate floor" "$hz Hz" "$min_now" pass "The Frame pacing test should report about $hz Hz"
+    fi
   else
     row min_refresh refresh "Refresh-rate floor" "$hz Hz" "$min_now" fail "min_refresh_rate not set"
   fi
@@ -259,6 +313,20 @@ else
 fi
 peak=$(settings get system peak_refresh_rate 2>/dev/null)
 row peak_refresh refresh "Peak refresh rate setting" "-" "${peak:-null}" info "Set by One UI Motion smoothness"
+
+# --- Power Saving Mode ------------------------------------------------------
+# DisplayModeDirector: LOW_POWER_MODE -> render rate [0, 60] Hz at
+# PRIORITY_LOW_POWER_MODE_RENDER_RATE, above every user refresh setting.
+if [ "$psm" = 1 ]; then
+  if [ -n "$hz" ] && [ "$hz" -gt 60 ]; then
+    row psm power "Power Saving Mode" "-" "on" warn "Android caps rendering at 60 Hz while it is on, above the $hz Hz floor. Ultra's floor returns when it is turned off."
+  else
+    row psm power "Power Saving Mode" "-" "on" info "Android caps rendering at 60 Hz while it is on. Test results now show the cap, not the profile."
+  fi
+else
+  row psm power "Power Saving Mode" "-" "off" pass "No 60 Hz render cap"
+fi
+row psm_override power "High refresh rate during Power Saving Mode" "not overridden" "not overridden" info "The cap is a system_server vote with no setting to lift it. Tools that keep 120 Hz there hook the framework (LSPosed); this module does not."
 
 # --- Safety ---------------------------------------------------------------
 flag_now=$(getprop "$DURATIONS_FLAG")

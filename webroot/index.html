@@ -25,13 +25,20 @@
       <button class="btn" id="reboot-btn" type="button">Reboot</button>
     </div>
 
+    <div class="banner info" id="psm-banner" role="status" hidden>
+      <div>
+        <strong>Power Saving Mode is on</strong>
+        <p>Android caps rendering at 60 Hz while it is on, above every refresh setting, including Ultra's floor. Test results show the cap, not the profile. Turn it off to measure a profile.</p>
+      </div>
+    </div>
+
     <section class="card" aria-labelledby="h-profiles">
       <div class="card-head">
         <h2 id="h-profiles">Profile</h2>
         <span class="muted small" id="profile-note"></span>
       </div>
       <div class="profiles" id="profiles" role="radiogroup" aria-labelledby="h-profiles"></div>
-      <p class="muted small">The refresh-rate floor applies immediately. SurfaceFlinger frame timing and the wake boost are read only when it starts, so they apply after a reboot. Fast and Ultra hold the top refresh rate while the screen turns on, for a smoother lock screen and unlock; Efficiency and Balanced keep the firmware's wake and Always On Display behaviour. Your choice is saved across reboots and module updates.</p>
+      <p class="muted small">The refresh-rate floor applies immediately. SurfaceFlinger frame timing and the wake boost are read only when it starts, so they apply after a reboot. Fast and Ultra hold the top refresh rate while the screen turns on, for a smoother lock screen and unlock, and make sure SurfaceFlinger's touch boost runs, so a scroll starts at the top rate; Efficiency and Balanced keep the firmware's wake and Always On Display behaviour. Your choice is saved across reboots and module updates.</p>
     </section>
 
     <section class="card" aria-labelledby="h-audit">
@@ -73,6 +80,18 @@
         <div class="metrics" id="touch-metrics"></div>
         <div class="row-btns">
           <button class="btn ghost" id="touch-reset" type="button">Reset</button>
+        </div>
+
+        <h3 class="sub-h">Touch → top rate</h3>
+        <p class="muted small">Checks SurfaceFlinger's touch boost. Keep your fingers off the screen for 1.5 s so the panel can drop to a lower rate, then tap the pad once. It records 0.5 s of frames from the moment you touch and times how soon they reach the panel's top rate. Repeat 5 times.</p>
+        <div class="pad ramp" id="ramp-pad" aria-label="Touch boost test pad">
+          <div class="ramp-bar" id="ramp-bar"></div>
+          <span id="ramp-label">Wait 1.5 s, then tap</span>
+        </div>
+        <div class="metrics" id="ramp-metrics"></div>
+        <p class="muted small" id="ramp-status"></p>
+        <div class="row-btns">
+          <button class="btn ghost" id="ramp-reset" type="button">Reset</button>
         </div>
       </div>
 
